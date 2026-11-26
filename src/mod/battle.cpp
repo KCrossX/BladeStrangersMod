@@ -1,5 +1,8 @@
 #include "battle.h"
 
+#include "allocprof.h"
+#include "latency.h"
+
 #include <windows.h>
 
 #include "hooks.h"
@@ -74,6 +77,7 @@ void __fastcall Hook_InputUpdate(void* self, void* edx) {
         ++g_skippedInputUpdates;
         return;
     }
+    LatencyOnInputLatch();
     g_inputUpdate(self, edx);
 }
 
@@ -87,11 +91,24 @@ void AdvanceInputs() {
 
 // ---- battle step ---------------------------------------------------------------
 
+unsigned g_battleFrames = 0;
+void* g_battleCounted = nullptr;
+bool g_inStep = false;  // render thread is inside the battle update
+
 int StepOnce(void* self, void* edx) {
+    if (self != g_battleCounted) {  // new battle object -> restart the count
+        g_battleCounted = self;
+        g_battleFrames = 0;
+    }
+    ++g_battleFrames;
+    AllocProfPreStep();
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
+    g_inStep = true;
     int r = g_battleUpdate(self, edx);
+    g_inStep = false;
     QueryPerformanceCounter(&b);
+    AllocProfPostStep();
     g_updateTicks += b.QuadPart - a.QuadPart;
     ++g_updateCalls;
     return r;
@@ -140,6 +157,11 @@ void BattleStep() {
     if (!g_paused) return;
     ++g_stepRequests;
 }
+
+void* BattleCurrent() { return InBattle() ? g_battle : nullptr; }
+bool BattleInStep() { return g_inStep; }
+unsigned BattleFrameCount() { return g_battleFrames; }
+void BattleSetFrameCount(unsigned n) { g_battleFrames = n; }
 
 void BattleToggleDouble() {
     g_double = !g_double;

@@ -2,12 +2,22 @@
 
 #include "../proxy/proxy.h"
 #include "battle.h"
+#include "allocprof.h"
+#include "crashlog.h"
+#include "gljournal.h"
+#include "latency.h"
+#include "pacing.h"
 #include "hooks.h"
 #include "iat.h"
 #include "log.h"
 #include "memscan.h"
 #include "mod.h"
 #include "probes.h"
+#include "savestate.h"
+#include "stability.h"
+#include "taskgate.h"
+#include "texbackup.h"
+#include "bufbackup.h"
 
 namespace mod {
 namespace {
@@ -52,26 +62,41 @@ void OnFrame() {
     DWORD fgPid = 0;
     if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
     if (fgPid == GetCurrentProcessId()) {
-        if (KeyPressed(VK_F1)) Log("F1: save state (not implemented yet) at frame %u", g_frame);
-        if (KeyPressed(VK_F2)) Log("F2: load state (not implemented yet) at frame %u", g_frame);
+        if (KeyPressed(VK_F1)) SaveStateSave();
+        if (KeyPressed(VK_F2)) SaveStateLoad();
         if (KeyPressed(VK_F3)) {
             LogStackScan("F3 in SwapBuffers");
             BattleRequestStackScan();
         }
         if (KeyPressed(VK_F4)) MemScanRequest();
+        if (KeyPressed(VK_F5)) AllocProfRequest();
         if (KeyPressed(VK_F6)) BattleTogglePause();
         if (KeyPressed(VK_F7)) BattleStep();
         if (KeyPressed(VK_F8)) BattleToggleDouble();
+        if (KeyPressed(VK_F9)) LatencyToggleFinish();
+        if (KeyPressed(VK_F10)) PacingCycle();
     }
     MemScanOnFrame();
-    if (g_frame == 300) LogStackScan("frame 300 in SwapBuffers");
+    AllocProfOnFrame();
+    GlJournalOnFrame();
+    BufBackupOnFrame();
+    SaveStateOnFrame();
+    StabilityOnFrame();
+    if (g_frame == 300) {
+        LogStackScan("frame 300 in SwapBuffers");
+        SaveStateLogHeaps();
+    }
     ProbesOnFrame(g_frame, 300);
     BattleOnFrame(g_frame);
 }
 
 BOOL WINAPI Hook_SwapBuffers(HDC dc) {
     OnFrame();
-    return g_realSwapBuffers(dc);
+    PacingOnFrame();
+    LatencyBeforeSwap();
+    BOOL r = g_realSwapBuffers(dc);
+    LatencyAfterSwap();
+    return r;
 }
 
 BOOL WINAPI Hook_wglSwapBuffers(HDC dc) {
@@ -103,11 +128,19 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     Log("IAT hook OPENGL32!wglSwapBuffers: %s", g_realWglSwapBuffers ? "ok" : "not imported");
     if (!g_realSwapBuffers && !g_realWglSwapBuffers) Log("WARNING: no present hook installed; frame counter disabled");
 
+    CrashLogInstall();
+    GlJournalInstall();
+    TaskGateInstall();
+    TexBackupInstall();
+    SaveStateConfigure(ini);
+    LatencyConfigure(ini);
+    PacingInstall(ini);
+    AllocProfInstall();
     BattleInstall();  // before probes, so a probe on the same RVA is skipped by MinHook
     ProbesInstallFromIni(ini);
 
-    Log("hotkeys: F1 = save state, F2 = load state (stubs), F3 = log stacks, F4 = one-frame memory diff, "
-        "F6 = pause battle, F7 = frame advance, F8 = double speed");
+    Log("hotkeys: F1 = save state, F2 = load state (battle only), F3 = log stacks, F4 = one-frame memory diff, F5 = allocation profile (battle), "
+        "F6 = pause battle, F7 = frame advance, F8 = double speed, F9 = low-latency mode, F10 = cycle frame pacing");
     return TRUE;
 }
 

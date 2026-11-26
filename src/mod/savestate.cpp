@@ -1,0 +1,603 @@
+#include "savestate.h"
+
+#include <windows.h>
+#include <intrin.h>
+#include <tlhelp32.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "allocprof.h"
+#include "audio.h"
+#include "battle.h"
+#include "gljournal.h"
+#include "pacing.h"
+#include "stability.h"
+#include "taskgate.h"
+#include "texbackup.h"
+#include "glstate.h"
+#include "bufbackup.h"
+#include "hooks.h"
+#include "log.h"
+#include "rva.h"
+
+namespace mod {
+namespace {
+
+// RFixedSizeHeap layout (from ctor/init at 0x2FF5A0):
+//   +0x00 vtable  +0x04 bool  +0x08 CRITICAL_SECTION (lock for alloc/free)
+//   +0x30 id      +0x34 arena base  +0x38 arena size
+// The TLSF-style allocator control data lives inside the arena itself.
+struct HeapInfo {
+    BYTE* obj;
+    int id;
+    BYTE* base;
+    size_t size;
+};
+const char* const kHeapNames[] = {"Main", "Device Heap", "BGM", "RANI Anime Data"};
+
+HeapInfo g_heaps[8];
+int g_numHeaps = 0;
+bool g_heapsScanned = false;
+
+struct Blob {
+    BYTE* src;
+    size_t size;
+    BYTE* copy;
+    bool scanLocks;
+};
+
+constexpr int kMaxBlobs = 32;
+
+struct State {
+    bool valid = false;
+    Blob blobs[kMaxBlobs];
+    int numBlobs = 0;
+    void* battle = nullptr;
+    unsigned battleFrame = 0;
+    size_t totalBytes = 0;
+    BYTE* stackLo = nullptr;  // start of the snapshotted startup frame
+};
+State g_state;
+
+// Byte ranges that must keep their *live* value on load: Windows lock objects
+// (CRITICAL_SECTIONs) inside the snapshot. Restoring an old lock state over a
+// lock another thread holds right now would corrupt it and deadlock.
+//
+// Lesson from the second F2 test: the DebugInfo == -1 heuristic matched ~2,100
+// spots in the Main arena that were really allocator (TLSF) bitmaps and list
+// heads. Keeping their live bytes while the rest of the arena rolled back
+// mixed two allocator states, so the next allocation failed and the game's
+// alloc (0x2FF6D0) slept forever holding the heap lock. So:
+//  - strong matches (debug info points back) are always kept live;
+//  - weak matches are only kept live if, at load time, the live bytes look
+//    like a lock held by some *other* thread (an unlocked lock restores fine).
+struct Keep {
+    BYTE* p;
+    size_t n;
+    bool strong;  // debug-info back-link matched (statistics only)
+    bool always;  // known lock we hold across the copy: always keep live
+};
+Keep* g_keep = nullptr;
+int g_numKeep = 0, g_capKeep = 0, g_numStrong = 0;
+
+void AddKeep(BYTE* p, size_t n, bool strong, bool always = false) {
+    if (g_numKeep == g_capKeep) {
+        g_capKeep = g_capKeep ? g_capKeep * 2 : 256;
+        g_keep = static_cast<Keep*>(realloc(g_keep, g_capKeep * sizeof(Keep)));
+    }
+    g_keep[g_numKeep++] = {p, n, strong, always};
+    g_numStrong += strong;
+}
+
+// Third F2 test: "strong" matches were 1,638 doubly-linked list nodes
+// (next->prev == self looks exactly like DebugInfo->CriticalSection == cs),
+// i.e. TLSF free lists again. So no candidate is trusted by shape alone: it
+// is kept live only if, in the live memory or in the snapshot, it looks held
+// by a thread that really exists in this process (and isn't us).
+DWORD g_tids[512];
+int g_numTids = 0;
+
+void RefreshThreadIds() {
+    g_numTids = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te = {sizeof(te)};
+    DWORD pid = GetCurrentProcessId();
+    for (BOOL ok = Thread32First(snap, &te); ok && g_numTids < 512; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID == pid) g_tids[g_numTids++] = te.th32ThreadID;
+    }
+    CloseHandle(snap);
+}
+
+bool IsOurThread(DWORD tid) {
+    for (int i = 0; i < g_numTids; ++i) {
+        if (g_tids[i] == tid) return true;
+    }
+    return false;
+}
+
+bool HeldByOtherThread(const BYTE* p) {
+    auto cs = reinterpret_cast<const RTL_CRITICAL_SECTION*>(p);
+    auto owner = static_cast<DWORD>(reinterpret_cast<uintptr_t>(cs->OwningThread));
+    return owner != 0 && owner != GetCurrentThreadId() && cs->RecursionCount > 0 && cs->RecursionCount < 64 &&
+           cs->LockCount <= -2 && IsOurThread(owner);
+}
+
+int g_keptAtLastLoad = 0;
+
+// One bit per 4 KB page of the 4 GB address space (128 KB): readable or not.
+// Built with one VirtualQuery walk per save; per-candidate VirtualQuery calls
+// over a 96 MB scan took minutes and froze the game (first F1 test).
+uint32_t* g_readable = nullptr;
+
+void BuildReadableMap() {
+    constexpr size_t kWords = (size_t(1) << 20) / 32;  // 2^20 pages
+    if (!g_readable) g_readable = static_cast<uint32_t*>(VirtualAlloc(nullptr, kWords * 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    memset(g_readable, 0, kWords * 4);
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t a = 0x10000; VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)); ) {
+        uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        uintptr_t next = base + mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            for (uintptr_t pg = base >> 12; pg < (next >> 12); ++pg) g_readable[pg >> 5] |= 1u << (pg & 31);
+        }
+        if (next <= a) break;  // wrapped around the top of the address space
+        a = next;
+    }
+}
+
+inline bool Readable(uintptr_t p) {
+    uintptr_t pg = p >> 12;
+    return (g_readable[pg >> 5] >> (pg & 31)) & 1;
+}
+
+// Finds CRITICAL_SECTIONs in [start, start+size):
+//  a) DebugInfo points to an RTL_CRITICAL_SECTION_DEBUG whose CriticalSection
+//     field points back at us (strong match), or
+//  b) DebugInfo == -1 (no debug info, the Win8+ default), with an unlocked or
+//     plausible lock shape: LockCount <= -1, RecursionCount >= 0 small, and
+//     OwningThread == 0 iff RecursionCount == 0.
+void FindLocks(BYTE* start, size_t size) {
+    auto end = start + size - sizeof(CRITICAL_SECTION);
+    for (BYTE* p = start; p <= end; p += 4) {
+        auto cs = reinterpret_cast<RTL_CRITICAL_SECTION*>(p);
+        auto dbg = reinterpret_cast<uintptr_t>(cs->DebugInfo);
+        bool match = false, strong = false;
+        if (dbg == uintptr_t(-1)) {
+            LONG rc = cs->RecursionCount;
+            match = cs->LockCount <= -1 && rc >= 0 && rc < 64 && ((cs->OwningThread == nullptr) == (rc == 0)) &&
+                    cs->SpinCount < 0x10000000;
+            // Reject long runs of 0xFF bytes (fill patterns): require the
+            // OwningThread/RecursionCount words to not both be -1.
+            if (match && cs->LockCount == -1 && reinterpret_cast<uintptr_t>(cs->LockSemaphore) == uintptr_t(-1))
+                match = false;
+        } else if (dbg >= 0x10000 && (dbg & 3) == 0 && Readable(dbg) && Readable(dbg + 8)) {
+            match = strong = reinterpret_cast<RTL_CRITICAL_SECTION_DEBUG*>(dbg)->CriticalSection == cs;
+        }
+        if (match) {
+            AddKeep(p, sizeof(CRITICAL_SECTION), strong);
+            p += sizeof(CRITICAL_SECTION) - 4;
+        }
+    }
+}
+
+LARGE_INTEGER g_freq;
+
+double MsSince(const LARGE_INTEGER& a) {
+    LARGE_INTEGER b;
+    QueryPerformanceCounter(&b);
+    return 1000.0 * double(b.QuadPart - a.QuadPart) / double(g_freq.QuadPart);
+}
+
+bool Committed(const void* p, size_t size) {
+    MEMORY_BASIC_INFORMATION mbi;
+    auto a = static_cast<const BYTE*>(p);
+    auto end = a + size;
+    while (a < end) {
+        if (!VirtualQuery(a, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+        a = static_cast<const BYTE*>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return true;
+}
+
+// The heaps are locals of the startup function (0x29AF..), which is still on
+// the render thread's stack below the run loop. Scan upward from here.
+void ScanHeaps() {
+    g_heapsScanned = true;
+    g_numHeaps = 0;
+    auto vt = reinterpret_cast<uintptr_t>(GameRva(rva::kFixedSizeHeapVtable));
+    auto tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+    auto p = reinterpret_cast<uintptr_t*>(_AddressOfReturnAddress());
+    auto top = reinterpret_cast<uintptr_t*>(tib->StackBase);
+    for (; p + 16 < top && g_numHeaps < 8; ++p) {
+        if (*p != vt) continue;
+        auto obj = reinterpret_cast<BYTE*>(p);
+        int id = *reinterpret_cast<int*>(obj + 0x30);
+        BYTE* base = *reinterpret_cast<BYTE**>(obj + 0x34);
+        size_t size = *reinterpret_cast<size_t*>(obj + 0x38);
+        if (id < 0 || id > 7 || !base || size < 0x100000 || !Committed(base, 0x1000)) continue;
+        g_heaps[g_numHeaps++] = {obj, id, base, size};
+    }
+}
+
+HeapInfo* FindHeap(int id) {
+    if (!g_heapsScanned) ScanHeaps();
+    for (int i = 0; i < g_numHeaps; ++i) {
+        if (g_heaps[i].id == id) return &g_heaps[i];
+    }
+    return nullptr;
+}
+
+bool GetDataSection(BYTE** start, size_t* size) {
+    auto base = static_cast<BYTE*>(GameRva(0));
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (memcmp(sec->Name, ".data", 6) == 0) {
+            *start = base + sec->VirtualAddress;
+            *size = (sec->Misc.VirtualSize + 0xFFF) & ~size_t(0xFFF);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Which heap arenas to snapshot (bsmod.ini [savestate] heaps=0,1). .data is
+// always included. Lock scanning is only done for .data and Main: other arenas
+// are too big to scan (reading untouched pages is slow) and are assumed to
+// hold no CRITICAL_SECTIONs.
+int g_heapIds[4] = {0, 1, 2, 3};
+int g_numHeapIds = 4;
+
+void FreeBlobs() {
+    for (int i = 0; i < g_state.numBlobs; ++i) VirtualFree(g_state.blobs[i].copy, 0, MEM_RELEASE);
+    g_state.numBlobs = 0;
+    g_state.valid = false;
+}
+
+// Adds [src, src+size) as one or more blobs of at most 64 MB each, so large
+// arenas don't need one huge contiguous buffer in our 32-bit address space.
+bool AddBlobs(BYTE* src, size_t size, bool scanLocks) {
+    constexpr size_t kChunk = 64u << 20;
+    for (size_t off = 0; off < size; off += kChunk) {
+        if (g_state.numBlobs == kMaxBlobs) {
+            Log("savestate: too many blobs");
+            return false;
+        }
+        size_t n = (size - off < kChunk) ? size - off : kChunk;
+        auto copy = static_cast<BYTE*>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!copy) {
+            Log("savestate: could not allocate %u KB for a snapshot buffer (error %lu)", (unsigned)(n / 1024),
+                GetLastError());
+            return false;
+        }
+        g_state.blobs[g_state.numBlobs++] = {src + off, n, copy, scanLocks};
+    }
+    return true;
+}
+
+// Builds the copy ranges for one save. Rebuilt on every save because the
+// other heaps' used extent grows.
+//
+// Fifth F2 test (fast fail 0xC0000409 = abort() from a TLSF integrity check):
+// Main objects own blocks in the other heaps. If such an object is destroyed
+// after a save, its block is freed in (say) the Device Heap; restoring Main
+// brings the object back still pointing at the freed block, and the next free
+// is a double free. So every heap is snapshotted - but only up to its
+// high-water mark (TLSF carves blocks from the low end of its free space),
+// plus the arena's last page where TLSF keeps its end sentinel.
+bool PrepareBlobs() {
+    QueryPerformanceFrequency(&g_freq);
+    FreeBlobs();
+
+    BYTE* data;
+    size_t dataSize;
+    if (!GetDataSection(&data, &dataSize)) {
+        Log("savestate: game.exe .data section not found");
+        return false;
+    }
+    size_t total = dataSize;
+    bool ok = AddBlobs(data, dataSize, true);
+
+    // Tenth F2 test (pause menu open, then load -> call through null from the
+    // sub-mode stack at [mgr+0x7AC..0x7B0], mgr = 0x0077E514): the game's app
+    // and manager objects are locals of the startup function, on the render
+    // thread's stack, like the heap objects. Snapshot that frame: everything
+    // above the slot holding the run loop's return address into it.
+    BYTE* stackLo = nullptr;
+    BYTE* stackHi = reinterpret_cast<BYTE*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+    auto runLoopRet = reinterpret_cast<uintptr_t>(GameRva(rva::kRunLoopReturn));
+    for (auto p = static_cast<uintptr_t*>(_AddressOfReturnAddress()); reinterpret_cast<BYTE*>(p + 1) <= stackHi; ++p) {
+        if (*p == runLoopRet) {
+            stackLo = reinterpret_cast<BYTE*>(p + 1);
+            break;
+        }
+    }
+    if (!stackLo) {
+        Log("savestate: startup frame not found on the render thread stack");
+        FreeBlobs();
+        return false;
+    }
+    g_state.stackLo = stackLo;
+    ok = ok && AddBlobs(stackLo, stackHi - stackLo, true);
+    total += stackHi - stackLo;
+    for (int i = 0; ok && i < g_numHeapIds; ++i) {
+        HeapInfo* h = FindHeap(g_heapIds[i]);
+        if (!h) {
+            Log("savestate: heap id %d not found", g_heapIds[i]);
+            ok = false;
+            break;
+        }
+        size_t used = h->size;
+        if (h->id != 0) {  // Main is copied whole (its lock scan covers it all)
+            uintptr_t hw = HeapHighWater(h->obj);
+            if (hw > reinterpret_cast<uintptr_t>(h->base)) {
+                size_t off = ((hw - reinterpret_cast<uintptr_t>(h->base)) + 0xFFFF) & ~size_t(0xFFFF);
+                used = off + 0x10000 < h->size ? off + 0x10000 : h->size;  // +64 KB margin
+            } else if (hw == 0) {
+                Log("savestate: heap %d has no recorded allocations - copying it whole", h->id);
+            }
+        }
+        ok = AddBlobs(h->base, used, h->id == 0);
+        total += used;
+        if (ok && used < h->size) {
+            ok = AddBlobs(h->base + h->size - 0x1000, 0x1000, false);  // TLSF end sentinel
+            total += 0x1000;
+        }
+    }
+    if (!ok) {
+        FreeBlobs();
+        return false;
+    }
+    g_state.totalBytes = total;
+    return true;
+}
+
+void LogScope() {
+    char buf[256];
+    int n = 0;
+    for (int i = 0; i < g_numHeapIds; ++i) {
+        HeapInfo* h = FindHeap(g_heapIds[i]);
+        size_t used = 0;
+        for (int b = 0; b < g_state.numBlobs; ++b) {
+            const Blob& bl = g_state.blobs[b];
+            if (bl.src >= h->base && bl.src < h->base + h->size) used += bl.size;
+        }
+        n += wsprintfA(buf + n, "%s%s %u/%u MB", i ? ", " : "", kHeapNames[h->id], (unsigned)(used >> 20),
+                       (unsigned)(h->size >> 20));
+        // Sanity check of the high-water mark: the 64 KB right above the copied
+        // range should never have been written (all zero).
+        size_t head = used > 0x1000 && used < h->size ? used - 0x1000 : 0;  // exclude the sentinel page
+        if (h->id != 0 && head && head + 0x10000 <= h->size - 0x1000) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(h->base + head);
+            bool dirty = false;
+            for (size_t k = 0; k < 0x10000 / 4 && !dirty; ++k) dirty = p[k] != 0;
+            if (dirty) Log("savestate: WARNING heap %d has data above its high-water mark - snapshot may be incomplete", h->id);
+        }
+    }
+    unsigned frameKb = (unsigned)((reinterpret_cast<BYTE*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase) -
+                                   g_state.stackLo) / 1024);
+    Log("savestate: scope %u MB in %d buffers: .data + startup frame %u KB + %s", (unsigned)(g_state.totalBytes >> 20),
+        g_state.numBlobs, frameKb, buf);
+}
+
+// ---- other threads are suspended during every copy ----------------------------
+// Sixth F2 test: C0000264 (STATUS_RESOURCE_NOT_OWNED) in the game's busy worker
+// thread (0x301B84 -> 0x3404AF -> 0x340824). It entered a job-system lock in
+// .data (RVA ~0x61F514) *while* the load was copying .data, the copy wrote the
+// saved "unlocked" state over it, and its LeaveCriticalSection failed. Locks
+// can only be judged reliably if nothing else runs during the copy.
+HANDLE g_suspended[512];
+int g_numSuspended = 0;
+
+void SuspendOthers() {
+    g_numSuspended = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te = {sizeof(te)};
+    DWORD pid = GetCurrentProcessId(), me = GetCurrentThreadId();
+    for (BOOL ok = Thread32First(snap, &te); ok && g_numSuspended < 512; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == me) continue;
+        HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+        if (!t) continue;
+        if (SuspendThread(t) == (DWORD)-1) {
+            CloseHandle(t);
+            continue;
+        }
+        // SuspendThread is asynchronous; GetThreadContext waits until the
+        // thread has really stopped.
+        CONTEXT c = {};
+        c.ContextFlags = CONTEXT_CONTROL;
+        GetThreadContext(t, &c);
+        g_suspended[g_numSuspended++] = t;
+    }
+    CloseHandle(snap);
+}
+
+void ResumeOthers() {
+    for (int i = 0; i < g_numSuspended; ++i) {
+        ResumeThread(g_suspended[i]);
+        CloseHandle(g_suspended[i]);
+    }
+    g_numSuspended = 0;
+}
+
+// Copies with the allocator locks of all included heaps held (so no other
+// thread is inside an allocator), then with every other thread suspended.
+void CopyAll(bool toSnapshot) {
+    CRITICAL_SECTION* locks[5];
+    int nlocks = 0;
+    // Lock order matches the game's: audio code takes the audio lock and then
+    // allocates (heap lock), so take the audio lock first.
+    if (CRITICAL_SECTION* al = AudioLock()) {
+        locks[nlocks] = al;
+        EnterCriticalSection(locks[nlocks++]);
+    }
+    for (int i = 0; i < g_numHeapIds; ++i) {
+        locks[nlocks] = reinterpret_cast<CRITICAL_SECTION*>(FindHeap(g_heapIds[i])->obj + 0x08);
+        EnterCriticalSection(locks[nlocks++]);
+    }
+    // Nothing below may take a lock another thread could hold (no Log, no
+    // allocation): the other threads are frozen wherever they were.
+    RefreshThreadIds();
+    SuspendOthers();
+    for (int i = 0; i < g_state.numBlobs; ++i) {
+        Blob& b = g_state.blobs[i];
+        if (toSnapshot) {
+            memcpy(b.copy, b.src, b.size);
+        } else {
+            // Carry the live bytes of every lock into the snapshot first, so
+            // the restore leaves them untouched.
+            for (int k = 0; k < g_numKeep; ++k) {
+                const Keep& kp = g_keep[k];
+                if (kp.p < b.src || kp.p >= b.src + b.size) continue;
+                if (!kp.always && !HeldByOtherThread(kp.p) && !HeldByOtherThread(b.copy + (kp.p - b.src))) continue;
+                memcpy(b.copy + (kp.p - b.src), kp.p, kp.n);
+                ++g_keptAtLastLoad;
+            }
+            memcpy(b.src, b.copy, b.size);
+        }
+    }
+    ResumeOthers();
+    while (nlocks) LeaveCriticalSection(locks[--nlocks]);
+}
+
+// Locks don't move during a battle, so the (slow) scan runs once per battle.
+void* g_locksScannedFor = nullptr;
+
+bool RefreshLocks(void* battle) {
+    if (battle == g_locksScannedFor) return false;
+    g_locksScannedFor = battle;
+    BuildReadableMap();
+    g_numKeep = 0;
+    g_numStrong = 0;
+    for (int i = 0; i < g_state.numBlobs; ++i) {
+        if (g_state.blobs[i].scanLocks) FindLocks(g_state.blobs[i].src, g_state.blobs[i].size);
+    }
+    // The audio manager's lock lives inside the manager object (in Main) and
+    // we hold it during every copy: never overwrite it.
+    if (CRITICAL_SECTION* al = AudioLock()) AddKeep(reinterpret_cast<BYTE*>(al), sizeof(CRITICAL_SECTION), false, true);
+    // Same for the heap locks (heap objects live in the snapshotted startup frame).
+    for (int i = 0; i < g_numHeaps; ++i) AddKeep(g_heaps[i].obj + 0x08, sizeof(CRITICAL_SECTION), false, true);
+    return true;
+}
+
+}  // namespace
+
+void SaveStateConfigure(const wchar_t* iniPath) {
+    wchar_t buf[64];
+    GetPrivateProfileStringW(L"savestate", L"heaps", L"0,1,2,3", buf, ARRAYSIZE(buf), iniPath);
+    g_numHeapIds = 0;
+    for (wchar_t* p = buf; *p && g_numHeapIds < 4;) {
+        wchar_t* end;
+        long id = wcstol(p, &end, 10);
+        if (end == p) break;
+        if (id >= 0 && id <= 3) g_heapIds[g_numHeapIds++] = (int)id;
+        p = (*end == L',') ? end + 1 : end;
+    }
+    if (g_numHeapIds == 0) g_heapIds[g_numHeapIds++] = 0;
+    char ids[32] = "";
+    for (int i = 0; i < g_numHeapIds; ++i) wsprintfA(ids + lstrlenA(ids), i ? ",%d" : "%d", g_heapIds[i]);
+    Log("savestate: configured heaps = %s (+ .data)", ids);
+}
+
+void SaveStateOnFrame() {
+    // A savestate belongs to one battle; once that battle is gone, drop it so
+    // the GL journal stops deferring deletes.
+    if (g_state.valid && BattleCurrent() != g_state.battle && !BattleCurrent()) {
+        g_state.valid = false;
+        GlJournalDeactivate();
+        TexBackupOnSave();  // drop texture and buffer backups too
+        BufBackupOnSave();
+        Log("savestate: battle ended - savestate dropped");
+    }
+}
+
+void SaveStateLogHeaps() {
+    ScanHeaps();
+    Log("heaps: %d RFixedSizeHeap found on the render thread stack", g_numHeaps);
+    for (int i = 0; i < g_numHeaps; ++i) {
+        const HeapInfo& h = g_heaps[i];
+        Log("  id %d %-16s obj %p  arena %p..%p (%u MB)", h.id, h.id < 4 ? kHeapNames[h.id] : "?", h.obj, h.base,
+            h.base + h.size, (unsigned)(h.size >> 20));
+    }
+}
+
+void SaveStateSave() {
+    void* battle = BattleCurrent();
+    if (!battle) {
+        Log("savestate: save refused - not in a battle");
+        return;
+    }
+    if (const char* why = StabilityUnsteadyReason()) {
+        Log("savestate: save refused - game is mid-transition (%s); try again in a moment", why);
+        BeepAsync(300, 200, 1);
+        return;
+    }
+    if (!PrepareBlobs()) return;
+    LogScope();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    bool scanned = RefreshLocks(battle);
+    double scanMs = MsSince(t);
+    QueryPerformanceCounter(&t);
+    int sounds = AudioStopAll();  // snapshot must contain no playing sounds
+    if (!TaskGateClose(100)) {
+        Log("savestate: save refused - an engine task is still running; try again");
+        BeepAsync(300, 200, 1);
+        return;
+    }
+    CopyAll(true);
+    TaskGateOpen();
+    GlJournalOnSave();  // GL calls only outside CopyAll (threads suspended there)
+    TexBackupOnSave();
+    BufBackupOnSave();
+    GlStateCapture();   // real GL state matching the game's cached state just saved
+    g_state.valid = true;
+    g_state.battle = battle;
+    g_state.battleFrame = BattleFrameCount();
+    if (scanned)
+        Log("savestate: SAVED at battle frame %u in %.1f ms (+%.1f ms lock scan: %d lock-shaped candidates, %d with "
+            "back-linked debug info), %d sounds stopped",
+            g_state.battleFrame, MsSince(t), scanMs, g_numKeep, g_numStrong, sounds);
+    else
+        Log("savestate: SAVED at battle frame %u in %.1f ms (lock scan cached), %d sounds stopped", g_state.battleFrame,
+            MsSince(t), sounds);
+}
+
+void SaveStateLoad() {
+    if (!g_state.valid) {
+        Log("savestate: load refused - nothing saved");
+        return;
+    }
+    if (BattleCurrent() != g_state.battle) {
+        Log("savestate: load refused - saved in a different battle (or not in battle now)");
+        return;
+    }
+    if (const char* why = StabilityUnsteadyReason()) {
+        Log("savestate: load refused - game is mid-transition (%s); try again in a moment", why);
+        BeepAsync(300, 200, 1);
+        return;
+    }
+    unsigned from = BattleFrameCount();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    g_keptAtLastLoad = 0;
+    int sounds = AudioStopAll();  // XAudio2 must hold no voices into Main
+    if (!TaskGateClose(100)) {
+        Log("savestate: load refused - an engine task is still running; try again");
+        BeepAsync(300, 200, 1);
+        return;
+    }
+    CopyAll(false);
+    TaskGateOpen();
+    GlJournalOnLoad();
+    TexBackupOnLoad();
+    BufBackupOnLoad();
+    GlStateRestore();   // last: the texture restore above rebinds textures
+    BattleSetFrameCount(g_state.battleFrame);
+    Log("savestate: LOADED battle frame %u (was at %u) in %.1f ms, %d locks kept live, %d sounds stopped",
+        g_state.battleFrame, from, MsSince(t), g_keptAtLastLoad, sounds);
+}
+
+}  // namespace mod

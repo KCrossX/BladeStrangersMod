@@ -12,4 +12,12 @@ void BattleRequestStackScan();
 void BattleTogglePause();
 void BattleStep();
 void BattleToggleDouble();
+
+// The running LGameMode_battle object, or nullptr when not in a battle.
+void* BattleCurrent();
+// True while the render thread is inside the battle update (one sim step).
+bool BattleInStep();
+// Number of battle steps run in the current battle (sim frame index).
+unsigned BattleFrameCount();
+void BattleSetFrameCount(unsigned n);
 }  // namespace mod
