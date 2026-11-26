@@ -1,10 +1,13 @@
 #include <windows.h>
 
 #include "../proxy/proxy.h"
+#include "battle.h"
 #include "hooks.h"
 #include "iat.h"
 #include "log.h"
+#include "memscan.h"
 #include "mod.h"
+#include "probes.h"
 
 namespace mod {
 namespace {
@@ -51,7 +54,19 @@ void OnFrame() {
     if (fgPid == GetCurrentProcessId()) {
         if (KeyPressed(VK_F1)) Log("F1: save state (not implemented yet) at frame %u", g_frame);
         if (KeyPressed(VK_F2)) Log("F2: load state (not implemented yet) at frame %u", g_frame);
+        if (KeyPressed(VK_F3)) {
+            LogStackScan("F3 in SwapBuffers");
+            BattleRequestStackScan();
+        }
+        if (KeyPressed(VK_F4)) MemScanRequest();
+        if (KeyPressed(VK_F6)) BattleTogglePause();
+        if (KeyPressed(VK_F7)) BattleStep();
+        if (KeyPressed(VK_F8)) BattleToggleDouble();
     }
+    MemScanOnFrame();
+    if (g_frame == 300) LogStackScan("frame 300 in SwapBuffers");
+    ProbesOnFrame(g_frame, 300);
+    BattleOnFrame(g_frame);
 }
 
 BOOL WINAPI Hook_SwapBuffers(HDC dc) {
@@ -88,7 +103,11 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     Log("IAT hook OPENGL32!wglSwapBuffers: %s", g_realWglSwapBuffers ? "ok" : "not imported");
     if (!g_realSwapBuffers && !g_realWglSwapBuffers) Log("WARNING: no present hook installed; frame counter disabled");
 
-    Log("hotkeys: F1 = save state, F2 = load state (stubs)");
+    BattleInstall();  // before probes, so a probe on the same RVA is skipped by MinHook
+    ProbesInstallFromIni(ini);
+
+    Log("hotkeys: F1 = save state, F2 = load state (stubs), F3 = log stacks, F4 = one-frame memory diff, "
+        "F6 = pause battle, F7 = frame advance, F8 = double speed");
     return TRUE;
 }
 

@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $sources = @(
     'src\proxy\proxy.cpp', 'src\proxy\winmm_forwards.cpp',
     'src\mod\main.cpp', 'src\mod\log.cpp', 'src\mod\iat.cpp', 'src\mod\winmm_wraps.cpp',
-    'src\mod\hooks.cpp'
+    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp'
 ) | ForEach-Object { "`"$(Join-Path $root $_)`"" }
 
 $opt = if ($Debug) { '/Od /Zi' } else { '/O2 /Zi' }
@@ -45,4 +45,6 @@ if ($Install) {
     Copy-Item "$out\winmm.dll" (Join-Path $root 'game\winmm.dll') -Force
     Copy-Item "$out\winmm.pdb" (Join-Path $root 'game\winmm.pdb') -Force
     "Installed to game\winmm.dll"
+    $ini = Join-Path $root 'game\bsmod.ini'
+    if (-not (Test-Path $ini)) { Copy-Item (Join-Path $root 'config\bsmod.ini') $ini; "Installed default game\bsmod.ini" }
 }
