@@ -79,6 +79,16 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* ep) {
     // come back through this handler: ignore them instead of logging (they
     // filled the log with WINMM.dll+0x6E2D entries).
     if (t_inHandler) return EXCEPTION_CONTINUE_SEARCH;
+    // Faults inside the mod itself are guarded probes (__try reads); a real
+    // crash there still reaches the FATAL unhandled-exception line.
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&Handler), &self);
+    HMODULE at = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(ep->ContextRecord->Eip), &at) &&
+        at == self)
+        return EXCEPTION_CONTINUE_SEARCH;
     // Log the first few faults anywhere (a crash in a driver or ntdll still
     // has game.exe frames below it). Some may be first-chance faults that
     // something handles; the last ones before the process dies are the crash.

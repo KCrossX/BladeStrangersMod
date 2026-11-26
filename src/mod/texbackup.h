@@ -12,4 +12,5 @@ namespace mod {
 void TexBackupInstall();  // IAT hooks on glTexImage2D / glTexSubImage2D
 void TexBackupOnSave();   // drop backups (the new save is the new baseline)
 void TexBackupOnLoad();   // re-upload backups, then drop them
+void TexBackupEnable(bool on);  // off: no backups taken (rollback stress test)
 }  // namespace mod

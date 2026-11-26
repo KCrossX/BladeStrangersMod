@@ -6,6 +6,8 @@
 #include "../proxy/proxy.h"
 #include "../proxy/winmm_indices.h"
 #include "mod.h"
+#include "clockprobe.h"
+#include <intrin.h>
 
 using proxy::Real;
 
@@ -23,6 +25,7 @@ MMRESULT WINAPI Wrap_timeEndPeriod(UINT period) {
 
 DWORD WINAPI Wrap_timeGetTime() {
     mod::EnsureInit();
+    mod::ClockProbeNoteTimeGetTime(_ReturnAddress());
     return Real<decltype(&timeGetTime)>(proxy::idx_timeGetTime)();
 }
 

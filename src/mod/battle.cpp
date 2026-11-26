@@ -1,6 +1,8 @@
 #include "battle.h"
 
 #include "allocprof.h"
+#include "determinism.h"
+#include "rollback.h"
 #include "latency.h"
 
 #include <windows.h>
@@ -102,6 +104,7 @@ int StepOnce(void* self, void* edx) {
     }
     ++g_battleFrames;
     AllocProfPreStep();
+    DeterminismBeforeStep();
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
     g_inStep = true;
@@ -109,6 +112,7 @@ int StepOnce(void* self, void* edx) {
     g_inStep = false;
     QueryPerformanceCounter(&b);
     AllocProfPostStep();
+    DeterminismAfterStep();
     g_updateTicks += b.QuadPart - a.QuadPart;
     ++g_updateCalls;
     return r;
@@ -116,6 +120,7 @@ int StepOnce(void* self, void* edx) {
 
 int __fastcall Hook_BattleUpdate(void* self, void* edx) {
     g_battle = self;
+    if (RollbackActive()) return RollbackFrame(self);
     if (g_wantStack) {
         g_wantStack = false;
         Log("battle update: this=%p", self);
@@ -157,6 +162,9 @@ void BattleStep() {
     if (!g_paused) return;
     ++g_stepRequests;
 }
+
+int BattleRawStep(void* self) { return StepOnce(self, nullptr); }
+void BattleAdvanceInputs() { AdvanceInputs(); }
 
 void* BattleCurrent() { return InBattle() ? g_battle : nullptr; }
 bool BattleInStep() { return g_inStep; }

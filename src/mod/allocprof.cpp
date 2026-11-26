@@ -275,6 +275,49 @@ void AllocProfInstall() {
     HookGame(rva::kHeapRealloc, &Hook_HeapRealloc, &g_heapRealloc, "RFixedSizeHeap::realloc");
 }
 
+bool AllocProfFind(uintptr_t addr, AllocInfo* out) {
+    EnterCriticalSection(&g_lock);
+    bool found = false;
+    for (uint32_t i = 0; i < kTableSize; ++i) {
+        const Block& b = g_table[i];
+        if (b.ptr > 1 && addr >= b.ptr && addr < b.ptr + (b.size ? b.size : 1)) {
+            out->ptr = b.ptr;
+            out->size = b.size;
+            out->caller = b.caller;
+            out->modeVt = b.modeVt;
+            out->phase = b.phase;
+            out->audio = b.audio != 0;
+            found = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return found;
+}
+
+const char* AllocProfPhaseName(int phase) { return phase >= 0 && phase < 3 ? kPhaseNames[phase] : "?"; }
+
+bool AllocProfDescribe(uintptr_t addr, char* out, int n) {
+    // Linear scan of the live-block table; only used for short reports.
+    EnterCriticalSection(&g_lock);
+    const Block* best = nullptr;
+    for (uint32_t i = 0; i < kTableSize; ++i) {
+        const Block& b = g_table[i];
+        if (b.ptr > 1 && addr >= b.ptr && addr < b.ptr + (b.size ? b.size : 1)) {
+            best = &b;
+            break;
+        }
+    }
+    if (best) {
+        wsprintfA(out, "block %08X+0x%X (size %u) caller 0x%06X, allocated in mode 0x%06X during %s%s",
+                  (unsigned)best->ptr, (unsigned)(addr - best->ptr), best->size, best->caller, best->modeVt,
+                  kPhaseNames[best->phase], best->audio ? " [audio]" : "");
+    }
+    LeaveCriticalSection(&g_lock);
+    if (!best) lstrcpynA(out, "no tracked block (allocator metadata, or allocated before tracking began)", n);
+    return best != nullptr;
+}
+
 uintptr_t HeapHighWater(void* heap) {
     for (const HighWater& h : g_hw) {
         if (h.heap == heap) return h.hw;

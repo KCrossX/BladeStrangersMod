@@ -1,0 +1,397 @@
+# Blade Strangers mod — development history
+
+Status as of 2026-11-27: **savestates (F1/F2) work in training mode, the
+fight simulation is verified deterministic (Phase 4), and a rollback stress
+test (F12) runs at 1.8 ms per save and ~16 ms per 7-frame rollback (Phase 5,
+in progress).**
+
+This document is the narrative: what was built, what we learned about the game,
+what went wrong and why. Raw addresses, struct offsets and tables live in
+[re-notes.md](re-notes.md). Every address here is an **RVA** (offset from
+game.exe's image base); the running game is ASLR-relocated.
+
+---
+
+## 1. Goal and plan
+
+Goal: add savestates to Blade Strangers, and eventually rollback netcode
+(client-side prediction with re-simulation), on the Steam PC version.
+
+The original phase plan, with status:
+
+| Phase | What | Status |
+|---|---|---|
+| 0 | Tooling, get code running inside the game | Done |
+| 1 | Find the main loop; separate the sim step from rendering | Done |
+| 2 | Control per-frame input | Mostly done (input latch gated per sim step) |
+| 3 | Savestate v1 (training-mode quality) | **Done** |
+| 4 | Determinism test: save, replay inputs, load, replay, compare hashes | **Done** — sim deterministic |
+| 5 | Savestate v2: small and fast enough for rollback (< 1–2 ms) | **In progress** — 1.8 ms per save, ~16 ms per 7-frame rollback |
+| 6 | Rollback (GGPO-style) over the game's Steam P2P transport | Planned |
+| 7 | Polish: audio during resimulation, input delay setting, stats | Planned |
+
+A side quest (input latency / frame pacing) came up along the way; see §6.
+
+---
+
+## 2. Setup
+
+- **Working copy.** All work happens on a copy of the Steam install at
+  `C:\Users\kadir\BladeStrangersMod\game`; the Steam folder is untouched. The
+  copy runs fine outside the Steam folder (with Steam running).
+- **Binary facts.** `game.exe` is 32-bit x86, OpenGL (with a bundled GLEW),
+  Large Address Aware, ASLR on, PE timestamp 1617093048. It is wrapped in
+  **SteamStub DRM variant 3.1** (`.bind` section). MSVC RTTI is intact, so class
+  names and vtables are recoverable.
+- **Static analysis copy.** Steamless v3.1.0.5 (`tools/steamless/`, not in
+  git) unpacks a *copy* to `analysis/game.exe.unpacked.exe` (not in git). Its
+  RVAs match the running game exactly.
+- **Toolchain.** Visual Studio (MSVC, x86), MinHook v1.3.4 vendored in
+  `third_party/minhook` (pinned to the release tag rather than the 2-day-old
+  tip). No Ghidra: disassembly is done with `dumpbin` via `tools/dis.ps1`.
+- **Build.** `build.ps1` builds MinHook + the mod into `build/winmm.dll`;
+  `build.ps1 -Install` copies it into `game/` (and a default `bsmod.ini` if
+  missing). The log is `game/bsmod.log`.
+
+### How code gets into the game
+
+The first plan was a fake `freeglut.dll`, but **game.exe doesn't import
+freeglut.dll or steam_api.dll** (both are loaded dynamically). It does import
+`WINMM.dll`, which is not a KnownDLL, so a `winmm.dll` next to game.exe wins.
+
+- `tools/gen_winmm_proxy.ps1` reads the 192 exports of the system winmm.dll
+  and generates a `.def` plus naked `jmp` forwarders.
+- The 6 functions game.exe actually imports (`timeGetTime`,
+  `timeBeginPeriod`, `timeEndPeriod`, `joyGetNumDevs`, `joyGetDevCapsW`,
+  `joyGetPosEx`) are wrapped instead, and **run mod init on first call**.
+- Why lazy init: SteamStub decrypts `.text` only *after* our `DllMain` has
+  run. The game's own first winmm call proves its code is decrypted and
+  running, so hooking then is safe.
+
+---
+
+## 3. Timeline
+
+All on 2026-11-26.
+
+### Phase 0 — tooling
+- winmm proxy built and loaded; IAT hook on `GDI32!SwapBuffers` gives a
+  per-frame callback; game runs ~59 fps.
+- Steamless unpack, MinHook integrated (`mod::HookGame(rva, ...)`).
+
+### Phase 1 — main loop and sim step
+- `tools/rtti.ps1` extracted **525 vtables** (class, vfuncs, bases) to
+  `analysis/vtables.tsv` / `vfuncs.tsv`.
+- **Probes** (`src/mod/probes.cpp`): config-driven call counters on any RVA or
+  vtable, logging calls/frame, thread, `this` and caller. Plus a stack scan
+  (F3) that lists return addresses.
+- Result, all verified at runtime, one thread, once per frame:
+  `RAppBase::v4` run loop → `RWglAdapter::v25` → frame callback `0x2B38F0` →
+  **appUpdate `0x2B2830`** → present `0x302DF0` → draw → `SwapBuffers`.
+  Update and draw are separate calls — good for rollback.
+- **Battle step = `LGameMode_battle::v4` (`0x0DBC50`)**, called once per
+  frame from the mode dispatcher inside appUpdate. Costs **~100–200 µs**.
+  Return value 1 = "mode finished".
+- Step control hotkeys: F6 pause, F7 frame advance, F8 double speed — the user
+  confirmed the whole fight freezes/steps/doubles with them.
+- Memory diff (F4): only ~8 MB of 1.8 GB changes per frame; most of it is
+  driver/audio buffers.
+
+### Phase 2 — input
+- Bug found by the user: with the fight paused, a button held before F7 never
+  produced an attack. Cause: the input latch **`RInput::update` (`0x2CA560`)**
+  computes "pressed this frame" edges once per *real* frame, so presses were
+  consumed on frames where the sim didn't step.
+- Fix: the latch is gated with the battle step (skipped while paused unless a
+  step is queued; run again before the extra step at double speed).
+  **Rule for rollback: exactly one input latch per simulated frame.**
+- Observed: the game has a **1-frame input buffer** (input shows/acts on the
+  second stepped frame).
+- `RNetInput` overrides the latch's `v14` hook point — the natural place to
+  inject remote/predicted input later.
+
+### Phase 3 — savestate v1
+Thirteen iterations, each driven by a user test and a crash/glitch report.
+The full list is in §5. In short, the snapshot grew from "copy the Main heap"
+to a coordinated procedure that also handles audio, other threads, the task
+system, GPU objects and GL state.
+
+### Phase 4 — determinism test (2026-11-27)
+- F11 harness (`src/mod/determinism.cpp`): save; run A records every input
+  queue pop for N frames; load; runs B and C replay those pops. Memory
+  (`.data`, startup frame, Main) is hashed in 4 KB pages before and after each
+  battle step; every RNG call is traced; clock reads inside the step are logged.
+- Results over five test rounds:
+  - 120 frames: ~10 noisy pages, flat — looked clean, but too short.
+  - 600 frames: replays B and C drifted apart (up to 181 pages, almost all
+    written by the battle step). Byte diffs showed wall-clock ticks in memory.
+  - RNG trace: identical in all runs (27,749 then 44,735 calls) — the game
+    makes the same decisions every time.
+  - Equalizing the runs' timing cut B-vs-C to ≤ 17 short-lived pages. The
+    clock probe found every clock read in the step: audio timestamps
+    (`RAudioBehavior`, sound start), task delays, and a resource wait loop.
+- **Conclusion: the fight simulation is deterministic.** Wall-clock time only
+  changes stored timestamps and when memory is freed.
+- Bug found by the test: after replays, D-pad/Start stopped working. The input
+  queue pairs with a kernel semaphore of free slots; replay skipped real pops
+  and a load reset the queue's memory, leaving the producer with no slots
+  forever. Fixed in the replay and in every savestate load (queues stay live).
+
+### Phase 5 — fast savestate (2026-11-27, in progress)
+- **Dirty-page snapshots.** The game allocates its four heap arenas through
+  one function (`0x2ED8B0`); the mod hooks it before the heaps exist and
+  allocates them with `VirtualAlloc(MEM_WRITE_WATCH)`, so Windows tracks which
+  pages are written. `snap2.cpp` keeps a shadow copy of every written page and,
+  per save, copies only pages changed since the last one, logging their old
+  contents so up to 8 saves back stay reachable. The first save of a fight is a
+  ~400 ms baseline (1.2 GB); after that the fight writes only ~400–650 pages
+  per frame.
+- Two crashes on the way: the arenas were first registered at the game's
+  pointer (+0x80 into the allocation), so every tracked "page" straddled two
+  real ones; and the one-time lock scan read memory other threads were freeing.
+- **F12 rollback stress test.** Save every frame; every 60 frames load 7 back
+  and re-simulate them at once with recorded inputs, checking each frame's RNG
+  calls against the live run.
+  - First run: no crash, but 222 of 259 re-simulated frames desynced, always
+    from the second re-simulated frame on. Cause: **rendering draws random
+    numbers from the same RNG as the fight** (~60 of ~73 calls per frame), and
+    re-simulation doesn't render. Effects now use a private copy of the RNG
+    while F12 is on → **0 desyncs** in every run since.
+  - Speed: 63 ms per save, 520 ms per rollback. A timing breakdown showed
+    58 ms was just listing and pausing threads (two system-wide Toolhelp
+    snapshots per save). Enumerating only the game's own threads
+    (`NtGetNextThread`) and asking `GetWriteWatch` with a small buffer brought
+    it to **4.5 ms per save and 38 ms per 7-frame rollback**.
+  - Then two more cuts. **Query range:** the 832 MB arena's change query cost
+    ~1 ms because it scales with the range. Bounding each arena by its heap's
+    high-water mark took three tries: the game writes nearly every arena page
+    once before a fight, so neither "highest page ever written" nor "largest
+    unwritten gap" said anything. The high-water mark alone works, and a full
+    check every 120 saves confirms nothing above it changes. **No pausing on
+    saves:** a save holds the heap and audio locks and only reads, so it no
+    longer pauses the game's ~24 other threads (loads still do).
+    Result: **2.4 ms per save, ~24 ms per 7-frame rollback**, 0 desyncs.
+  - **Loads:** a page written every frame was copied ~15 times in a 7-frame
+    rollback (once per save undone). Working out each page's final content
+    first and writing it once halved the load to 6–7 ms.
+  - **Two crashes and a wrong guess.** Right after that change, F12 crashed
+    twice (an object restored as zeros). The new load and then unpaused saves
+    were blamed in turn. The real cause was older: a baseline asks Windows
+    which pages were ever written, but Windows only remembers since the last
+    reset. A second baseline in a session (F1/F2, then F12) saw 7,600 instead
+    of 300,000 pages and treated the rest as zero. F12 had always been the
+    first save of a session until the user tested F1/F2 first. The mod now
+    keeps its own per-session list of written pages. With that fixed, unpaused
+    saves were retested and are fine: **1.8 ms per save, ~16 ms per rollback**.
+  - A rare desync remains unexplained: in one long run, 2 of 156 rollbacks
+    made one extra RNG call per frame in a character's update (`LCharacter`
+    vfunc 9) from some frame on. It hasn't recurred since; the test now dumps
+    the calling objects when it does.
+
+### Side quest — sluggish controls
+The user felt the character was sluggish. Measurement showed the game is
+light (whole update 0.3–0.7 ms) and the problem is presentation latency and
+frame pacing; see §6.
+
+---
+
+## 4. What we learned about the engine
+
+Condensed; tables and offsets are in [re-notes.md](re-notes.md).
+
+**Main loop.** Single render/main thread; per frame: pace (sleep), input
+latch, appUpdate (managers, mode dispatcher → current game mode's `v4`),
+present. A global pacer object decides how to wait (§6).
+
+**Game modes.** `LMode` subclasses (title, select, battle, training, ...)
+with 10 vfuncs; slot 4 is the per-frame update. Current mode pointer is a
+global. A **sub-mode stack** (pause menu, dialogs) lives in a manager object.
+
+**Memory.**
+- Four `RFixedSizeHeap`s, each over one big arena with an in-arena TLSF
+  allocator: **Main** 96 MB, **Device Heap** 832 MB, **BGM** 64 MB,
+  **RANI Anime Data** 384 MB. The heap objects and the game's app/manager
+  objects are **locals of the startup function**, i.e. they live on the main
+  thread's stack for the whole session.
+- `operator new` (`0x29CAF0`) allocates from a "current heap" (normally Main),
+  falling back to CRT `malloc`.
+- **34 per-class fixed-size object pools** (descriptors in `.data`, chunks
+  carved from Main at boot, 24.5 MB).
+- The battle step writes only ~247 KB of distinct Main memory per second, but
+  it allocates from **shared engine pools**: scene nodes, meshes, nodes and
+  sound data. Game logic, scene graph and audio are intertwined — there is no
+  separable "sim-only" heap. (This is why the "separate sim heap" design was
+  dropped in favour of whole-heap snapshots; §5, step 4.)
+
+**Audio.** An audio manager with 32 channels; each playing sound owns an
+`XAudio2Implementer` (`IXAudio2VoiceCallback`) in Main plus an XAudio2 source
+voice. XAudio2's own thread calls back into those game objects. The game's
+channel stop (`0x2FE590`) stops and destroys the voice safely.
+
+**Threads and tasks.** Besides the render thread there is a **busy worker
+thread** (a message-pump loop burning ~1 core) and several loader/audio
+threads. Threads run their queued tasks through `0x3407C0`; a thread registry
+lock sits in `.data`.
+
+**Rendering.** OpenGL, mostly fixed-function plus GLEW extensions. The game
+**updates textures and vertex buffers in place** (glyph caches, UI, sprite
+data) and **caches GL state on the CPU**, skipping redundant GL calls.
+
+**RNG.** Global `RRandomXor32` objects in `.data`, called 25–40×/frame in
+battle.
+
+---
+
+## 5. Hurdles and roadblocks (savestate v1)
+
+Each row was a real failure seen in testing. "Lesson" is what it taught us
+about the game or about savestates in general.
+
+| # | Symptom | Root cause | Fix | Lesson |
+|---|---|---|---|---|
+| 1 | F1 froze the game for minutes | Lock scan made one `VirtualQuery` per candidate pointer in 96 MB | Readable-page bitmap built once per save | Never do syscalls per word of a big scan |
+| 2 | F2 crashed (`0xDDDDDDDD`), then froze forever | "Lock-shaped" heuristic matched ~2,100 TLSF bitmaps; keeping them "live" mixed two allocator states. Game's alloc then `Sleep(100)`-looped forever holding the heap lock | Only keep locks that are actually held | Corrupting an allocator shows up as a *freeze*, not a crash, in this game |
+| 3 | F2 crashed again | "Strong" lock matches were doubly-linked list nodes (same shape) | Keep a lock live only if it's held by a thread that exists (Toolhelp) and isn't us | Shape-based detection is unsafe in heap data |
+| 4 | F2 crashed in XAudio2 + audio channel update | Main holds live audio state that XAudio2 (outside the snapshot) points into | **Audio quarantine**: stop all 32 channels before every save and load | External systems must be quiesced, not snapshotted |
+| — | Design pivot | Allocation profiling showed sim allocates from shared render/audio pools | Dropped "separate sim heap"; kept whole-heap snapshots + quarantines | Measure before designing |
+| 5 | Process vanished (`0xC0000409` fast fail) | Main objects own blocks in other heaps → after load, a double free → TLSF `abort()` | Snapshot **all four heaps**, heaps 1–3 only up to a tracked **high-water mark** (+ last page for the TLSF sentinel); `abort()` hooked to log | Ownership crosses heap boundaries |
+| 6 | Freeze; `STATUS_RESOURCE_NOT_OWNED` in the worker thread | Worker took a lock in `.data` *during* the copy, which overwrote it | **Suspend all other threads** during the copy (after taking audio + heap locks) | Nothing may run while memory is being replaced |
+| 7 | Projectile invisible after F2 (but still hit) | Its GL buffers/textures were deleted after the save; memory restore can't revive GPU objects | **GL object journal**: defer `glDelete*` while a savestate exists; save flushes, load revives and deletes post-save creations | GPU objects are external state |
+| 8 | Crash after loading a save taken mid-**training restart** | Snapshot of a half-done transition | **Stability gate**: refuse F1/F2 for 30 frames after async allocs, > 250 GL objects/frame or > 1500 allocs/frame | Some moments are not restorable; refuse them |
+| 9 | Crash after two loads 200 ms apart (garbage data blob) | Worker thread suspended halfway through an engine task | **Task gate**: SRW lock around `0x3407C0`; save/load wait (≤ 100 ms) for running tasks | Suspend threads only at safe points |
+| 10 | Crash loading with the pause menu open | Manager (with the sub-mode stack) lives on the main thread's stack, not in a heap | Snapshot the **startup function's stack frame** (~15 KB) | Not all game state is heap state |
+| 11 | Garbled UI text after F2 | Glyph/UI textures updated in place; pixels not restored | **Texture backup**: first update after a save reads the texture back; load re-uploads | GPU *contents* are external state too |
+| 12 | HUD drew whole texture atlas pages | Game's CPU-side GL state cache restored, real GL state not | **GL state capture/restore** (bindings, enables, blend/depth/etc.) | Engines cache driver state |
+| 13 | HP bar stayed at post-save value; HUD garbled ~10 frames | HUD geometry in GL buffers, rebuilt only on change | **Buffer backup** (BufferData/SubData/Map) | Same as #11, for buffers |
+
+Two diagnostic tools made most of these findable:
+- **Crash logger** (`src/mod/crashlog.cpp`): vectored handler + unhandled
+  filter + hooked CRT `abort()`, logging registers and a call chain.
+- **Thread snapshot** (`tools/threadsnap.ps1`): attaches from outside, briefly
+  suspends each thread of a *frozen* game and prints EIP and call chain. This
+  found bugs #2 and #6.
+
+---
+
+## 6. Latency and frame pacing
+
+**Findings.**
+- The game is light: battle step ~0.1 ms, whole update 0.3–0.7 ms, input read
+  ~2–3 ms before present. Sluggishness is **presentation**, not performance.
+- The game paces itself with a timer: `Sleep((int)(16.67 ms − elapsed))` in
+  the frame callback. Integer sleeps cause frame-start jitter (p95 ~21–22 ms).
+- It runs **windowed (1280×720)** by default. With V-sync on, `SwapBuffers`
+  still returns in 0.4 ms: the Windows compositor presents, adding latency.
+- The game **boots windowed even when fullscreen is selected**, then switches.
+- **Danger found:** forcing V-sync pacing in a window made the game run at
+  ~1000 fps (game logic once per frame ⇒ ~16× speed). Game speed is tied to
+  frame rate, so any pacing mode must hold exactly 60 Hz.
+
+**Measured (user session).**
+
+| Setup | p95 frame time | Missed frames / 300 |
+|---|---|---|
+| Windowed | ~22.5 ms | 0–4 |
+| Fullscreen | ~19 ms | 0–2 |
+| Fullscreen + glFinish | 16.8 ms | 5–9 |
+| Fullscreen + V-sync pacing + glFinish (settled) | ~17.0 ms (exact 16.67 avg) | 0–2 |
+| Windowed + glFinish | 26–33 ms | 10–57 (worse) |
+
+**What the mod provides** (`src/mod/pacing.cpp`, `src/mod/latency.cpp`):
+- `[pacing] mode` — 0 game, **1 precise timer (default)**, 2 V-sync pacing
+  (fullscreen + ~60 Hz only; continuously checked, falls back to precise if a
+  60-frame average leaves 16.0–17.3 ms, i.e. if game speed would drift).
+- `[latency] finish` — glFinish after SwapBuffers (F9).
+- Latency stats every 300 frames; beeps report mode changes.
+- Recommendation to players: **fullscreen**; V-sync pacing + glFinish when
+  stable.
+
+---
+
+## 7. Savestate v1 — how it works now
+
+**Scope** (~779 MB): game.exe `.data`, the startup function's stack frame
+(~15 KB), all of Main (96 MB), and Device/BGM/RANI up to their high-water
+marks (≈541/22/119 MB) plus each arena's last page.
+
+**Save (F1)**, ~230 ms:
+1. Refuse if not in battle, or if the stability gate says "mid-transition".
+2. Build copy ranges; first save of a battle scans for lock objects (~0.5 s).
+3. Stop all sounds.
+4. Close the task gate (wait ≤ 100 ms for running engine tasks, else refuse).
+5. Take the audio lock, then all heap locks; suspend all other threads.
+6. Copy; resume threads; release locks; open the task gate.
+7. GL: flush deferred deletes, drop texture/buffer backups, capture GL state.
+
+**Load (F2)**, ~210 ms: same steps 1 and 3–6, but copying back (keeping the
+live bytes of locks held by other threads and of the locks we hold), then:
+GL journal (revive deferred, delete post-save objects) → texture backups
+(~60 MB) → buffer backups (~650 KB) → GL state restore.
+
+The savestate is dropped automatically when the battle ends.
+
+---
+
+## 8. Code map
+
+| File | Purpose |
+|---|---|
+| `src/proxy/*` | Generated winmm.dll forwarders and loader |
+| `src/mod/main.cpp` | Init, frame hook (SwapBuffers), hotkeys |
+| `src/mod/rva.h` | All known game addresses |
+| `src/mod/hooks.*`, `iat.*` | MinHook wrapper (RVA based), IAT hooks |
+| `src/mod/log.*`, `crashlog.*` | Log file/console; crash and abort logging |
+| `src/mod/probes.*` | Config-driven call probes, stack scans |
+| `src/mod/battle.*` | Battle step hook, input latch gating, F6/F7/F8 |
+| `src/mod/memscan.*` | F4 one-frame memory diff |
+| `src/mod/allocprof.*` | F5 allocation profiler; per-heap high-water marks |
+| `src/mod/savestate.*` | F1/F2 savestate core |
+| `src/mod/audio.*` | Audio quarantine (stop all channels) |
+| `src/mod/taskgate.*` | Task gate around the engine task pump |
+| `src/mod/stability.*` | Mid-transition detection |
+| `src/mod/gljournal.*` | Deferred GL deletes |
+| `src/mod/texbackup.*`, `bufbackup.*` | GPU texture / buffer content backups |
+| `src/mod/glstate.*` | GL state capture/restore |
+| `src/mod/latency.*`, `pacing.*` | Latency stats, frame pacing modes, beeps |
+| `src/mod/determinism.*`, `clockprobe.*` | F11 determinism test, RNG hooks, clock-read probe |
+| `src/mod/arena.*` | Heap arenas allocated with write-watch |
+| `src/mod/snap2.*` | Incremental dirty-page snapshots with a ring of 8 |
+| `src/mod/rollback.*` | F12 rollback stress test, render-side RNG copy |
+| `tools/*.ps1` | Proxy generator, RTTI extractor, disassembler, pool scanner, thread snapshot |
+
+**Hotkeys:** F1 save · F2 load · F3 stack log · F4 memory diff · F5 allocation
+profile · F6 pause · F7 frame advance · F8 double speed · F9 glFinish ·
+F10 cycle pacing · F11 determinism test · F12 rollback stress test. Low beep =
+request refused (see log).
+
+---
+
+## 9. Known limitations
+
+- **Rollback cost:** 1.8 ms per save (was ~200 ms in v1), ~16 ms for a
+  7-frame rollback (about one frame at 60 fps), of which loading is 6–7 ms.
+- A rare desync (2 in 156 rollbacks, one run) is not yet explained.
+- The render-side RNG copy is only active during F12; netplay needs it always.
+- Shadow memory for snapshots is ~1.2 GB of address space.
+- The F12 test turns off texture/buffer backups and stops sounds on each save,
+  so it shows the sim, not polished visuals or audio.
+- Sounds cut on every save/load (by design of the audio quarantine). Music may
+  not come back until the next round.
+- Not restored on the GPU: render-to-texture (FBO) contents, compressed/3D
+  textures, mip levels other than 0.
+- Saving is refused for half a second around heavy transitions (restart, big
+  effects).
+- Memory: snapshot buffers take ~780 MB of address space; fine with the game's
+  Large Address Aware flag, but nothing to spare.
+- Tested in training mode only, single PC.
+- All addresses are for one game build (PE timestamp 1617093048).
+
+## 10. Next steps
+
+1. ~~Phase 4 — determinism test~~ — done; see the timeline.
+2. **Phase 5 — fast savestate** (in progress): dirty-page snapshots done and
+   desync-free under F12 (1.8 ms per save). Remaining: faster loads (6–7 ms),
+   explain the rare desync, keep the render-side RNG copy on outside F12,
+   shrink the 1.2 GB shadow, handle audio/GPU during re-simulation.
+3. **Phase 6 — rollback** over the game's existing Steam P2P lobby/transport,
+   injecting remote input at `RNetInput`'s latch hook point.

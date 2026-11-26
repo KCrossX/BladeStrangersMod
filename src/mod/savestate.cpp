@@ -1,4 +1,4 @@
-#include "savestate.h"
+﻿#include "savestate.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -8,6 +8,7 @@
 
 #include "allocprof.h"
 #include "audio.h"
+#include "determinism.h"
 #include "battle.h"
 #include "gljournal.h"
 #include "pacing.h"
@@ -16,6 +17,7 @@
 #include "texbackup.h"
 #include "glstate.h"
 #include "bufbackup.h"
+#include "snap2.h"
 #include "hooks.h"
 #include "log.h"
 #include "rva.h"
@@ -58,6 +60,16 @@ struct State {
     BYTE* stackLo = nullptr;  // start of the snapshotted startup frame
 };
 State g_state;
+
+// Phase 5 (snap2) mode, chosen when the arenas support write-watch.
+bool g_useSnap2 = false;
+void* g_snap2Battle = nullptr;
+bool g_snap2NeedBaseline = false;
+BYTE* g_v2Data = nullptr;
+size_t g_v2DataSize = 0;
+int g_ringSize = 1;   // reachable saves (1 = F1/F2)
+int g_loadBack = 0;   // saves to go back on the next load
+int g_saveIndex = 0;  // saves made in this battle (GL state ring slot)
 
 // Byte ranges that must keep their *live* value on load: Windows lock objects
 // (CRITICAL_SECTIONs) inside the snapshot. Restoring an old lock state over a
@@ -146,6 +158,17 @@ void BuildReadableMap() {
     }
 }
 
+// The readable-page map is built once, but the scan then runs for ~0.5 s with
+// other threads still running; one of them freed a region in between and the
+// read faulted (first F12 test, 0x013C0000). So the read itself is guarded.
+bool DebugInfoPointsTo(uintptr_t dbg, const RTL_CRITICAL_SECTION* cs) {
+    __try {
+        return reinterpret_cast<const RTL_CRITICAL_SECTION_DEBUG*>(dbg)->CriticalSection == cs;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 inline bool Readable(uintptr_t p) {
     uintptr_t pg = p >> 12;
     return (g_readable[pg >> 5] >> (pg & 31)) & 1;
@@ -172,7 +195,7 @@ void FindLocks(BYTE* start, size_t size) {
             if (match && cs->LockCount == -1 && reinterpret_cast<uintptr_t>(cs->LockSemaphore) == uintptr_t(-1))
                 match = false;
         } else if (dbg >= 0x10000 && (dbg & 3) == 0 && Readable(dbg) && Readable(dbg + 8)) {
-            match = strong = reinterpret_cast<RTL_CRITICAL_SECTION_DEBUG*>(dbg)->CriticalSection == cs;
+            match = strong = DebugInfoPointsTo(dbg, cs);
         }
         if (match) {
             AddKeep(p, sizeof(CRITICAL_SECTION), strong);
@@ -296,6 +319,26 @@ bool PrepareBlobs() {
         Log("savestate: game.exe .data section not found");
         return false;
     }
+    if (Snap2Available()) {
+        // Phase 5 path: no full-size buffers; snap2 tracks changed pages.
+        g_useSnap2 = true;
+        g_v2Data = data;
+        g_v2DataSize = dataSize;
+        BYTE* hi = reinterpret_cast<BYTE*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+        auto ret = reinterpret_cast<uintptr_t>(GameRva(rva::kRunLoopReturn));
+        g_state.stackLo = nullptr;
+        for (auto p = static_cast<uintptr_t*>(_AddressOfReturnAddress()); reinterpret_cast<BYTE*>(p + 1) <= hi; ++p) {
+            if (*p == ret) {
+                g_state.stackLo = reinterpret_cast<BYTE*>(p + 1);
+                break;
+            }
+        }
+        if (!g_state.stackLo) {
+            Log("savestate: startup frame not found on the render thread stack");
+            return false;
+        }
+        return true;
+    }
     size_t total = dataSize;
     bool ok = AddBlobs(data, dataSize, true);
 
@@ -390,7 +433,53 @@ void LogScope() {
 HANDLE g_suspended[512];
 int g_numSuspended = 0;
 
+// ntdll!NtGetNextThread walks only this process's threads and hands back
+// handles directly. The Toolhelp snapshot it replaces captures every thread on
+// the system and cost ~28 ms per call (two calls per save: ~58 of 63 ms).
+using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes,
+                                      ULONG flags, PHANDLE next);
+NtGetNextThreadFn g_ntGetNextThread = nullptr;
+bool g_ntResolved = false;
+
+void SuspendOthersToolhelp();
+
+// Suspends every other thread of the process and refreshes g_tids (the thread
+// list HeldByOtherThread checks) in the same pass.
 void SuspendOthers() {
+    if (!g_ntResolved) {
+        g_ntResolved = true;
+        g_ntGetNextThread = reinterpret_cast<NtGetNextThreadFn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread"));
+    }
+    if (!g_ntGetNextThread) {
+        RefreshThreadIds();
+        SuspendOthersToolhelp();
+        return;
+    }
+    g_numSuspended = 0;
+    g_numTids = 0;
+    DWORD me = GetCurrentThreadId();
+    HANDLE cur = nullptr;
+    for (;;) {
+        HANDLE next = nullptr;
+        LONG st = g_ntGetNextThread(GetCurrentProcess(), cur, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                    THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next);
+        // `cur` was only needed as the cursor unless we kept it as suspended.
+        if (cur && (g_numSuspended == 0 || g_suspended[g_numSuspended - 1] != cur)) CloseHandle(cur);
+        if (st < 0 || !next) break;
+        cur = next;
+        DWORD tid = GetThreadId(next);
+        if (g_numTids < 512) g_tids[g_numTids++] = tid;
+        if (tid == me || g_numSuspended >= 512) continue;
+        if (SuspendThread(next) == (DWORD)-1) continue;
+        CONTEXT c = {};
+        c.ContextFlags = CONTEXT_CONTROL;
+        GetThreadContext(next, &c);  // waits until it has really stopped
+        g_suspended[g_numSuspended++] = next;
+    }
+}
+
+void SuspendOthersToolhelp() {
     g_numSuspended = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
@@ -422,9 +511,78 @@ void ResumeOthers() {
     g_numSuspended = 0;
 }
 
+// ---- Phase 5: incremental snapshots (snap2) ----------------------------------------
+// Used when the arenas were allocated with write-watch (arena.cpp). The first
+// save of a battle takes a baseline; later saves copy only changed pages.
+struct KeptBytes {
+    BYTE* p;
+    size_t n;
+    BYTE bytes[0x130];
+};
+KeptBytes g_kept[64];
+
+// Runs with other threads suspended and locks held.
+void CopySnap2(bool toSnapshot) {
+    BYTE* stackHi = reinterpret_cast<BYTE*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+    // Arena queries stop above each heap's high-water mark (lock-free read).
+    auto setUsedEnds = [] {
+        for (int i = 0; i < g_numHeaps; ++i)
+            if (uintptr_t hw = HeapHighWater(g_heaps[i].obj))
+                Snap2SetUsedEnd(g_heaps[i].base, reinterpret_cast<void*>(hw));
+    };
+    if (toSnapshot) {
+        if (g_snap2NeedBaseline) {
+            Snap2Baseline(g_v2Data, g_v2DataSize, g_state.stackLo, stackHi - g_state.stackLo);
+            g_snap2NeedBaseline = false;
+            setUsedEnds();
+        } else {
+            setUsedEnds();
+            Snap2Save(g_ringSize);
+        }
+        return;
+    }
+    setUsedEnds();
+    // Keep the live bytes of locks held by other threads (and of the locks and
+    // queues we always keep) across the restore.
+    int nk = 0;
+    for (int k = 0; k < g_numKeep && nk < 64; ++k) {
+        const Keep& kp = g_keep[k];
+        if (!kp.always && !HeldByOtherThread(kp.p)) continue;
+        if (kp.n > sizeof(g_kept[0].bytes)) continue;
+        g_kept[nk].p = kp.p;
+        g_kept[nk].n = kp.n;
+        memcpy(g_kept[nk].bytes, kp.p, kp.n);
+        ++nk;
+    }
+    Snap2Load(g_loadBack);
+    for (int k = 0; k < nk; ++k) memcpy(g_kept[k].p, g_kept[k].bytes, g_kept[k].n);
+    g_keptAtLastLoad = nk;
+}
+
 // Copies with the allocator locks of all included heaps held (so no other
 // thread is inside an allocator), then with every other thread suspended.
+// CopyAll phase timing for snap2 saves, summed until SaveStateLogCopyBreakdown:
+// locks, thread list, suspend, copy, resume+unlock.
+bool g_suspendOnSave = false;  // [savestate] suspend_on_save
+double g_ldProf[5];             // same phases for snap2 loads
+unsigned g_ldProfN = 0;
+double g_ldPages = 0;
+double g_cpProf[5];
+unsigned g_cpProfN = 0, g_cpThreads = 0;
+LARGE_INTEGER g_cpFreq;
+double CpLap(LARGE_INTEGER& t) {
+    LARGE_INTEGER n;
+    QueryPerformanceCounter(&n);
+    double ms = 1000.0 * double(n.QuadPart - t.QuadPart) / double(g_cpFreq.QuadPart);
+    t = n;
+    return ms;
+}
+
 void CopyAll(bool toSnapshot) {
+    if (!g_cpFreq.QuadPart) QueryPerformanceFrequency(&g_cpFreq);
+    LARGE_INTEGER cpt;
+    QueryPerformanceCounter(&cpt);
+    double lap[5] = {};
     CRITICAL_SECTION* locks[5];
     int nlocks = 0;
     // Lock order matches the game's: audio code takes the audio lock and then
@@ -439,8 +597,37 @@ void CopyAll(bool toSnapshot) {
     }
     // Nothing below may take a lock another thread could hold (no Log, no
     // allocation): the other threads are frozen wherever they were.
-    RefreshThreadIds();
-    SuspendOthers();
+    lap[0] = CpLap(cpt);
+    // (thread list is refreshed by SuspendOthers itself)
+    lap[1] = CpLap(cpt);
+    // Incremental saves only read game memory and write our own shadow, with
+    // the heap and audio locks held and the task gate closed, so they no longer
+    // suspend the other threads (1.75 ms of a 3.6 ms save). Loads and the
+    // baseline still do: the Phase 3 crash was a load overwriting a lock while
+    // another thread was using it. [savestate] suspend_on_save=1 restores it.
+    bool suspend = !(toSnapshot && g_useSnap2 && !g_snap2NeedBaseline && !g_suspendOnSave);
+    if (suspend) SuspendOthers();
+    else g_numSuspended = 0;
+    lap[2] = CpLap(cpt);
+    if (g_useSnap2) {
+        unsigned threads = (unsigned)g_numSuspended;
+        bool baseline = g_snap2NeedBaseline;  // CopySnap2 clears it
+        CopySnap2(toSnapshot);
+        lap[3] = CpLap(cpt);
+        ResumeOthers();
+        while (nlocks) LeaveCriticalSection(locks[--nlocks]);
+        lap[4] = CpLap(cpt);
+        if (toSnapshot && !baseline) {
+            for (int i = 0; i < 5; ++i) g_cpProf[i] += lap[i];
+            ++g_cpProfN;
+            g_cpThreads += threads;
+        } else if (!toSnapshot) {
+            for (int i = 0; i < 5; ++i) g_ldProf[i] += lap[i];
+            ++g_ldProfN;
+            g_ldPages += Snap2LastStats().dirtyPages;
+        }
+        return;
+    }
     for (int i = 0; i < g_state.numBlobs; ++i) {
         Blob& b = g_state.blobs[i];
         if (toSnapshot) {
@@ -471,6 +658,13 @@ bool RefreshLocks(void* battle) {
     BuildReadableMap();
     g_numKeep = 0;
     g_numStrong = 0;
+    if (g_useSnap2) {
+        // Same scan scope as v1: .data, startup frame, Main.
+        FindLocks(g_v2Data, g_v2DataSize);
+        BYTE* stackHi = reinterpret_cast<BYTE*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+        FindLocks(g_state.stackLo, stackHi - g_state.stackLo);
+        if (HeapInfo* m = FindHeap(0)) FindLocks(m->base, m->size);
+    }
     for (int i = 0; i < g_state.numBlobs; ++i) {
         if (g_state.blobs[i].scanLocks) FindLocks(g_state.blobs[i].src, g_state.blobs[i].size);
     }
@@ -479,6 +673,12 @@ bool RefreshLocks(void* battle) {
     if (CRITICAL_SECTION* al = AudioLock()) AddKeep(reinterpret_cast<BYTE*>(al), sizeof(CRITICAL_SECTION), false, true);
     // Same for the heap locks (heap objects live in the snapshotted startup frame).
     for (int i = 0; i < g_numHeaps; ++i) AddKeep(g_heaps[i].obj + 0x08, sizeof(CRITICAL_SECTION), false, true);
+    // Input queues are transport between the input thread and the game, paired
+    // with a kernel semaphore of free slots: restoring their indices
+    // desynchronizes the two and input dies (seen after the determinism test).
+    void* queues[8];
+    int nq = DeterminismInputQueues(queues, 8);
+    for (int i = 0; i < nq; ++i) AddKeep(static_cast<BYTE*>(queues[i]), kInputQueueBytes, false, true);
     return true;
 }
 
@@ -498,7 +698,128 @@ void SaveStateConfigure(const wchar_t* iniPath) {
     if (g_numHeapIds == 0) g_heapIds[g_numHeapIds++] = 0;
     char ids[32] = "";
     for (int i = 0; i < g_numHeapIds; ++i) wsprintfA(ids + lstrlenA(ids), i ? ",%d" : "%d", g_heapIds[i]);
-    Log("savestate: configured heaps = %s (+ .data)", ids);
+    // Default 0. (Briefly 1 after two crashes that turned out to be the
+    // second-baseline bug in snap2.cpp, not this.)
+    g_suspendOnSave = GetPrivateProfileIntW(L"savestate", L"suspend_on_save", 0, iniPath) != 0;
+    Log("savestate: configured heaps = %s (+ .data), incremental saves %s other threads", ids,
+        g_suspendOnSave ? "suspend" : "do not suspend");
+}
+
+// ---- ring API for rollback ---------------------------------------------------------------
+namespace {
+double Since(LARGE_INTEGER& t) {
+    LARGE_INTEGER n;
+    QueryPerformanceCounter(&n);
+    double ms = 1000.0 * double(n.QuadPart - t.QuadPart) / double(g_freq.QuadPart);
+    t = n;
+    return ms;
+}
+}  // namespace
+
+void SaveStateLogCopyBreakdown() {
+    if (!g_cpProfN) return;
+    double n = g_cpProfN;
+    Log("  copy+suspend per save: locks %.2f, thread list %.2f, suspend %.2f (%.1f threads), snap2 copy %.2f, "
+        "resume+unlock %.2f ms",
+        g_cpProf[0] / n, g_cpProf[1] / n, g_cpProf[2] / n, g_cpThreads / n, g_cpProf[3] / n, g_cpProf[4] / n);
+    memset(g_cpProf, 0, sizeof(g_cpProf));
+    g_cpProfN = g_cpThreads = 0;
+    if (g_ldProfN) {
+        double m = g_ldProfN;
+        Log("  per load (%u loads, %.0f pages avg): locks %.2f, suspend %.2f, snap2 restore %.2f, resume+unlock %.2f ms",
+            g_ldProfN, g_ldPages / m, g_ldProf[0] / m, g_ldProf[2] / m, g_ldProf[3] / m, g_ldProf[4] / m);
+        memset(g_ldProf, 0, sizeof(g_ldProf));
+        g_ldProfN = 0;
+        g_ldPages = 0;
+    }
+    Snap2ProfileLog();
+}
+
+bool SaveStateRingSave(int ring, RingTimes* times) {
+    RingTimes tm = {};
+    QueryPerformanceFrequency(&g_freq);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    void* battle = BattleCurrent();
+    if (!battle || !Snap2Available()) return false;
+    bool baseline = g_snap2Battle != battle || !Snap2HasBaseline() || g_ringSize != ring;
+    if (baseline) {
+        g_useSnap2 = false;
+        if (!PrepareBlobs() || !g_useSnap2) return false;
+        RefreshLocks(battle);
+        g_snap2Battle = battle;
+        g_saveIndex = 0;
+    }
+    g_ringSize = ring;
+    g_snap2NeedBaseline = baseline;
+    tm.prepMs = Since(t);
+    tm.sounds = AudioStopAll();
+    tm.audioMs = Since(t);
+    if (!TaskGateClose(50)) return false;
+    tm.gateMs = Since(t);
+    CopyAll(true);
+    TaskGateOpen();
+    tm.copyMs = Since(t);
+    tm.pages = Snap2LastStats().dirtyPages;
+    if (baseline) {
+        GlJournalDeactivate();  // a fresh ring starts from this save
+    }
+    GlJournalOnSave(ring, true);
+    ++g_saveIndex;
+    GlStateCapture(g_saveIndex);
+    tm.glMs = Since(t);
+    g_state.valid = true;
+    g_state.battle = battle;
+    g_state.battleFrame = BattleFrameCount();
+    tm.baseline = baseline;
+    if (times) *times = tm;
+    return true;
+}
+
+bool SaveStateRingLoad(int back, RingTimes* times) {
+    RingTimes tm = {};
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    if (!g_state.valid || !g_useSnap2 || BattleCurrent() != g_state.battle || back >= Snap2Saves()) return false;
+    tm.sounds = AudioStopAll();
+    tm.audioMs = Since(t);
+    if (!TaskGateClose(50)) return false;
+    tm.gateMs = Since(t);
+    g_loadBack = back;
+    CopyAll(false);
+    g_loadBack = 0;
+    TaskGateOpen();
+    tm.copyMs = Since(t);
+    tm.pages = Snap2LastStats().dirtyPages;
+    GlJournalOnLoad(back, true);
+    g_saveIndex -= back;
+    GlStateRestore(g_saveIndex);
+    tm.glMs = Since(t);
+    if (times) *times = tm;
+    return true;
+}
+
+bool SaveStateRegion(int which, unsigned char** base, unsigned* size) {
+    if (which == 0) {
+        size_t n;
+        if (!GetDataSection(base, &n)) return false;
+        *size = (unsigned)n;
+        return true;
+    }
+    if (which == 1) {
+        if (!g_state.stackLo) return false;
+        *base = g_state.stackLo;
+        *size = (unsigned)(reinterpret_cast<BYTE*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase) - g_state.stackLo);
+        return true;
+    }
+    if (which == 2) {
+        HeapInfo* h = FindHeap(0);
+        if (!h) return false;
+        *base = h->base;
+        *size = (unsigned)h->size;
+        return true;
+    }
+    return false;
 }
 
 void SaveStateOnFrame() {
@@ -509,6 +830,8 @@ void SaveStateOnFrame() {
         GlJournalDeactivate();
         TexBackupOnSave();  // drop texture and buffer backups too
         BufBackupOnSave();
+        Snap2Drop();
+        g_snap2Battle = nullptr;
         Log("savestate: battle ended - savestate dropped");
     }
 }
@@ -523,19 +846,24 @@ void SaveStateLogHeaps() {
     }
 }
 
-void SaveStateSave() {
+bool SaveStateSave() {
     void* battle = BattleCurrent();
     if (!battle) {
         Log("savestate: save refused - not in a battle");
-        return;
+        return false;
     }
     if (const char* why = StabilityUnsteadyReason()) {
         Log("savestate: save refused - game is mid-transition (%s); try again in a moment", why);
         BeepAsync(300, 200, 1);
-        return;
+        return false;
     }
-    if (!PrepareBlobs()) return;
-    LogScope();
+    if (!PrepareBlobs()) return false;
+    if (g_useSnap2) {
+        g_snap2NeedBaseline = g_snap2Battle != battle || !Snap2HasBaseline();
+        g_snap2Battle = battle;
+    } else {
+        LogScope();
+    }
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     bool scanned = RefreshLocks(battle);
@@ -545,7 +873,7 @@ void SaveStateSave() {
     if (!TaskGateClose(100)) {
         Log("savestate: save refused - an engine task is still running; try again");
         BeepAsync(300, 200, 1);
-        return;
+        return false;
     }
     CopyAll(true);
     TaskGateOpen();
@@ -563,21 +891,27 @@ void SaveStateSave() {
     else
         Log("savestate: SAVED at battle frame %u in %.1f ms (lock scan cached), %d sounds stopped", g_state.battleFrame,
             MsSince(t), sounds);
+    if (g_useSnap2) {
+        Snap2Stats s = Snap2LastStats();
+        Log("savestate: snap2 %s: %u pages, %u KB copied in %.2f ms (shadow %u MB)",
+            g_snap2NeedBaseline ? "baseline" : "save", s.dirtyPages, s.bytes / 1024, s.ms, s.shadowMB);
+    }
+    return true;
 }
 
-void SaveStateLoad() {
+bool SaveStateLoad() {
     if (!g_state.valid) {
         Log("savestate: load refused - nothing saved");
-        return;
+        return false;
     }
     if (BattleCurrent() != g_state.battle) {
         Log("savestate: load refused - saved in a different battle (or not in battle now)");
-        return;
+        return false;
     }
     if (const char* why = StabilityUnsteadyReason()) {
         Log("savestate: load refused - game is mid-transition (%s); try again in a moment", why);
         BeepAsync(300, 200, 1);
-        return;
+        return false;
     }
     unsigned from = BattleFrameCount();
     LARGE_INTEGER t;
@@ -587,7 +921,7 @@ void SaveStateLoad() {
     if (!TaskGateClose(100)) {
         Log("savestate: load refused - an engine task is still running; try again");
         BeepAsync(300, 200, 1);
-        return;
+        return false;
     }
     CopyAll(false);
     TaskGateOpen();
@@ -598,6 +932,11 @@ void SaveStateLoad() {
     BattleSetFrameCount(g_state.battleFrame);
     Log("savestate: LOADED battle frame %u (was at %u) in %.1f ms, %d locks kept live, %d sounds stopped",
         g_state.battleFrame, from, MsSince(t), g_keptAtLastLoad, sounds);
+    if (g_useSnap2) {
+        Snap2Stats s = Snap2LastStats();
+        Log("savestate: snap2 load: %u pages, %u KB copied in %.2f ms", s.dirtyPages, s.bytes / 1024, s.ms);
+    }
+    return true;
 }
 
 }  // namespace mod

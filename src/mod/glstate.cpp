@@ -1,4 +1,4 @@
-#include "glstate.h"
+﻿#include "glstate.h"
 
 #include <windows.h>
 
@@ -112,7 +112,9 @@ struct State {
     int depthFunc = 0, depthMask = 1, cullMode = 0, frontFace = 0, alphaFunc = 0, matrixMode = 0;
     float alphaRef = 0;
     int viewport[4] = {}, scissor[4] = {};
-} g_state;
+};
+constexpr int kSlots = 16;
+State g_slots[kSlots];
 
 int Get(unsigned pname) {
     int v = 0;
@@ -122,7 +124,8 @@ int Get(unsigned pname) {
 
 }  // namespace
 
-void GlStateCapture() {
+void GlStateCapture(int slot) {
+    State& g_state = g_slots[((slot % kSlots) + kSlots) % kSlots];
     if (!g_loaded) LoadGl();
     if (!gl.getIntegerv || !gl.isEnabled || !gl.bindTexture) return;
     State& s = g_state;
@@ -169,7 +172,8 @@ void GlStateCapture() {
     s.valid = true;
 }
 
-void GlStateRestore() {
+void GlStateRestore(int slot) {
+    const State& g_state = g_slots[((slot % kSlots) + kSlots) % kSlots];
     const State& s = g_state;
     if (!s.valid || !g_loaded) return;
     auto setCap = [](unsigned cap, bool on) { on ? gl.enable(cap) : gl.disable(cap); };
@@ -209,3 +213,4 @@ void GlStateRestore() {
 }
 
 }  // namespace mod
+

@@ -6,8 +6,26 @@ namespace mod {
 // Must be called between frames on the render thread (from SwapBuffers).
 // Reads [savestate] heaps=<ids> from bsmod.ini (default "0" = Main only).
 void SaveStateConfigure(const wchar_t* iniPath);
-void SaveStateSave();
-void SaveStateLoad();
+// Both return false when refused (not in battle, mid-transition, task busy...).
+bool SaveStateSave();
+bool SaveStateLoad();
+
+// Ring saves for rollback (Phase 5): lightweight - no texture/buffer backups,
+// no stability gate, quiet. ring = reachable saves; load goes `back` saves back.
+struct RingTimes {
+    double prepMs, audioMs, gateMs, copyMs, glMs;
+    unsigned pages;
+    int sounds;
+    bool baseline;
+};
+bool SaveStateRingSave(int ring, RingTimes* times);
+bool SaveStateRingLoad(int back, RingTimes* times);
+// Logs (and resets) the average per-phase cost of ring saves since the last call.
+void SaveStateLogCopyBreakdown();
+
+// Memory the determinism test hashes, valid after a successful save:
+// 0 = game.exe .data, 1 = startup stack frame, 2 = Main arena.
+bool SaveStateRegion(int which, unsigned char** base, unsigned* size);
 // Render thread, once per frame: drops the savestate when its battle ends.
 void SaveStateOnFrame();
 // Logs all RFixedSizeHeap instances found on the main thread's stack.

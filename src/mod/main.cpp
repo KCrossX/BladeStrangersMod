@@ -1,9 +1,12 @@
 #include <windows.h>
 
 #include "../proxy/proxy.h"
+#include "arena.h"
 #include "battle.h"
 #include "allocprof.h"
 #include "crashlog.h"
+#include "determinism.h"
+#include "rollback.h"
 #include "gljournal.h"
 #include "latency.h"
 #include "pacing.h"
@@ -62,8 +65,12 @@ void OnFrame() {
     DWORD fgPid = 0;
     if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
     if (fgPid == GetCurrentProcessId()) {
-        if (KeyPressed(VK_F1)) SaveStateSave();
-        if (KeyPressed(VK_F2)) SaveStateLoad();
+        // F1/F2/F11 are ignored while a test owns the savestate.
+        bool busy = DeterminismActive() || RollbackActive();
+        if (KeyPressed(VK_F1) && !busy) SaveStateSave();
+        if (KeyPressed(VK_F2) && !busy) SaveStateLoad();
+        if (KeyPressed(VK_F11) && !busy) DeterminismRequest();
+        if (KeyPressed(VK_F12) && !DeterminismActive()) RollbackToggle();
         if (KeyPressed(VK_F3)) {
             LogStackScan("F3 in SwapBuffers");
             BattleRequestStackScan();
@@ -82,6 +89,8 @@ void OnFrame() {
     BufBackupOnFrame();
     SaveStateOnFrame();
     StabilityOnFrame();
+    DeterminismOnFrame();
+    RollbackOnFrame();
     if (g_frame == 300) {
         LogStackScan("frame 300 in SwapBuffers");
         SaveStateLogHeaps();
@@ -119,6 +128,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_game = GetModuleHandleW(nullptr);
     Log("bsmod loaded. game.exe base = %p (static base 0x00400000)", g_game);
     HooksInit();
+    ArenaInstall();  // first: must be in place before the game creates its heaps
 
     g_realSwapBuffers = reinterpret_cast<SwapBuffersFn>(
         HookIat(g_game, "GDI32.dll", "SwapBuffers", reinterpret_cast<void*>(&Hook_SwapBuffers)));
@@ -136,11 +146,12 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     LatencyConfigure(ini);
     PacingInstall(ini);
     AllocProfInstall();
+    DeterminismInstall(ini);
     BattleInstall();  // before probes, so a probe on the same RVA is skipped by MinHook
     ProbesInstallFromIni(ini);
 
     Log("hotkeys: F1 = save state, F2 = load state (battle only), F3 = log stacks, F4 = one-frame memory diff, F5 = allocation profile (battle), "
-        "F6 = pause battle, F7 = frame advance, F8 = double speed, F9 = low-latency mode, F10 = cycle frame pacing");
+        "F6 = pause battle, F7 = frame advance, F8 = double speed, F9 = low-latency mode, F10 = cycle frame pacing, F11 = determinism test, F12 = rollback stress test");
     return TRUE;
 }
 

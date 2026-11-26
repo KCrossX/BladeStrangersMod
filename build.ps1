@@ -1,4 +1,4 @@
-# Builds build\winmm.dll (32-bit) with MSVC. Pass -Install to copy it into game\.
+﻿# Builds build\winmm.dll (32-bit) with MSVC. Pass -Install to copy it into game\.
 param([switch] $Install, [switch] $Debug)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $sources = @(
     'src\proxy\proxy.cpp', 'src\proxy\winmm_forwards.cpp',
     'src\mod\main.cpp', 'src\mod\log.cpp', 'src\mod\iat.cpp', 'src\mod\winmm_wraps.cpp',
-    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp', 'src\mod\savestate.cpp', 'src\mod\crashlog.cpp', 'src\mod\allocprof.cpp', 'src\mod\latency.cpp', 'src\mod\pacing.cpp', 'src\mod\audio.cpp', 'src\mod\gljournal.cpp', 'src\mod\stability.cpp', 'src\mod\taskgate.cpp', 'src\mod\texbackup.cpp', 'src\mod\glstate.cpp', 'src\mod\bufbackup.cpp'
+    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp', 'src\mod\savestate.cpp', 'src\mod\crashlog.cpp', 'src\mod\allocprof.cpp', 'src\mod\latency.cpp', 'src\mod\pacing.cpp', 'src\mod\audio.cpp', 'src\mod\gljournal.cpp', 'src\mod\stability.cpp', 'src\mod\taskgate.cpp', 'src\mod\texbackup.cpp', 'src\mod\glstate.cpp', 'src\mod\bufbackup.cpp', 'src\mod\determinism.cpp', 'src\mod\clockprobe.cpp', 'src\mod\arena.cpp', 'src\mod\snap2.cpp', 'src\mod\rollback.cpp'
 ) | ForEach-Object { "`"$(Join-Path $root $_)`"" }
 
 $opt = if ($Debug) { '/Od /Zi' } else { '/O2 /Zi' }
@@ -30,7 +30,7 @@ $mhBuild = "cl /nologo /c /W3 /MT $opt /Fo`"$mhObj\\`" /Fd`"$mhObj\\`" $($mhSour
 
 $cl = "cl /nologo /std:c++17 /W4 /EHsc /MT $opt /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE " +
       "/I`"$mh\include`" /Fo`"$out\\`" /Fd`"$out\\`" /LD $($sources -join ' ') " +
-      "/link /DEF:`"$root\src\proxy\winmm.def`" /OUT:`"$out\winmm.dll`" /PDB:`"$out\winmm.pdb`" /IMPLIB:`"$out\winmm.lib`" /DEBUG /INCREMENTAL:NO " +
+      "/link /DEF:`"$root\src\proxy\winmm.def`" /OUT:`"$out\winmm.dll`" /PDB:`"$out\winmm.pdb`" /IMPLIB:`"$out\winmm.lib`" /DEBUG /INCREMENTAL:NO /MAP:`"$out\winmm.map`" " +
       "`"$out\minhook.lib`" kernel32.lib user32.lib"
 
 $env:PATH = "$(Split-Path $vswhere);$env:PATH"   # vcvarsall calls vswhere itself

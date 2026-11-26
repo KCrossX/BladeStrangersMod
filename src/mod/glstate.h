@@ -11,6 +11,7 @@ namespace mod {
 // Save and load run at the same point of a frame, so the real GL state at
 // save time matches the cache saved with it: capture it on save, put it back
 // on load (after the texture restore). Render thread, context current.
-void GlStateCapture();
-void GlStateRestore();
+// slot = ring position (F1/F2 use 0; rollback uses save index % 16).
+void GlStateCapture(int slot = 0);
+void GlStateRestore(int slot = 0);
 }  // namespace mod

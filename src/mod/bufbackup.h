@@ -14,4 +14,5 @@ namespace mod {
 void BufBackupOnFrame();  // once with the GL context current: patch pointers
 void BufBackupOnSave();   // drop backups
 void BufBackupOnLoad();   // re-upload backups, then drop them
+void BufBackupEnable(bool on);  // off: no backups taken (rollback stress test)
 }  // namespace mod

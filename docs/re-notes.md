@@ -1,5 +1,8 @@
 # Blade Strangers reverse-engineering notes
 
+Reference tables and raw findings. For the narrative (what was built, why,
+and what went wrong), see [development-history.md](development-history.md).
+
 All addresses are **RVAs** (offset from image base). The unpacked exe
 (`analysis\game.exe.unpacked.exe`) has base `0x400000`, so VA = RVA + 0x400000
 in dumpbin output. The running game is ASLR-relocated; use `mod::GameRva()`.
@@ -366,6 +369,213 @@ suspend threads -> memcpy (locks held by other threads kept live) -> resume
 -> GL journal -> texture backup -> buffer backup -> GL state.
 Far too heavy for rollback (needs < 1-2 ms); Phase 5 must shrink it.
 
+## Phase 4: determinism test (`src/mod/determinism.cpp`, F11)
+
+Input record/replay at the input queue pop `0x2CA770` (`bool thiscall(queue,
+State* out)`, `ret 4`; 5-slot ring of `0x34`-byte states at `queue+0x28`,
+count `+0x24`, read index `+0x1C`, lock at `queue+0`, filled by another
+thread). Runs: A record, B replay, C replay; page hashes of `.data`, startup
+frame and Main after every battle step.
+
+First run (120 frames, 24,683 pages): **~10 pages differ, flat for all
+frames** - no divergence. B != C: `.data 0x5FA000`, two startup-frame pages,
+a boot block (caller `0x08F28F`). A != B with B == C: `.data 0x617000`,
+`0x61F000`, `0x620000`, a boot block (caller `0x2CCEDD`, input code). RNG
+page and battle objects never differ. Next: 600-frame run with byte-level
+diffs of the noisy pages.
+
+Second run (600 frames): A != B with B == C stays <= 5 pages (save/load is
+consistent), but **B != C grows from 9 to 446 pages** - two replays of the same
+input diverge somewhere. Byte diffs at frame 0 show wall-clock time in memory:
+a millisecond tick (`00C916xx` vs `00C94Bxx`) at `.data 0x5FA734`, in a block
+from caller `0x34896D` and in the startup frame (plus other timestamps,
+floats and 3-vs-2 counters there). Next run classifies every diverging page
+by owner and by whether the battle step itself writes it (pre/post-step
+hashes in run C).
+
+Third run (600 frames, owner summary): 160 pages ever differed B vs C, **140
+written by the battle step itself** - pool chunk (caller `0x29CED8`, 81
+pages), sim allocations (`0x2A4528`, `0x2DB8B3`, `0x09B10D`, `0x08A3E4`), and
+`.data` incl. the RNG page `0x5E2000`; sim pages start diverging ~frames
+41-85. **The fight is not deterministic between replays.**
+
+### Input queue vs. kernel semaphore (bug found by the determinism test)
+
+After the test, D-pad/Start stopped working. The input queue (`0x12C` bytes:
+lock, read idx `+0x1C`, write idx `+0x20`, count `+0x24`, 5x `0x34` ring at
+`+0x28`) pairs with a **kernel semaphore of free slots** at `[queue+0x18]`:
+producer push `0x2C27A0` does `WaitForSingleObject(sem, 0)` before writing;
+pop releases. Replay skipped real pops -> semaphore drained to 0; a load then
+restored the queue's memory to "empty" -> producer can never push again.
+Fixes: replay still pops the real queue (into scratch); savestates always keep
+the queues' live bytes (`DeterminismInputQueues`). The live `RDefaultInput`
+objects (size `0x634`, vtable `0x563A88`) are 4 consecutive locals in the
+startup frame.
+
+### RNG
+
+`RRandomXor32` = xorshift128, state at `+4..+0x10`; `v11` `0x34F790` returns a
+float in [0,1) (x87); global RNG pointer `[RVA 0x5F36F0]`; generic "random in
+range" helper at `0x2DA43F`. All generator slots (v2, v3, v6-v12) are traced
+during the determinism test (first B/C divergence reported).
+
+Fourth run (RNG trace): **RNG identical in all three runs** - 27,749 calls,
+same callers, same states, none from other threads. D-pad/Start fine after the
+test (queue fix works). Page diffs: A vs B max 34 pages, B vs C max 181 (181
+written by the battle step). Run C was the slowest (it alone hashed before and
+after each step) and differs from both -> hypothesis: the battle step writes
+values that depend on real frame time. Next run hashes pre-step in all runs
+(equal timing) and records clock reads made inside the battle step
+(`src/mod/clockprobe.cpp`: game timer `0x2C9EE0`, QPC, timeGetTime,
+GetTickCount, by caller).
+
+Fifth run (equal timing in all runs + clock probe): **B vs C max 17 pages,
+short-lived (5-15 frames)**, was 181. RNG identical in all runs (44,735
+calls). A vs B differences with B == C: pool pages, i.e. memory released at
+different frames. Clock reads inside the battle step (all three runs):
+
+| Caller | Clock | Calls | What it is |
+|---|---|---|---|
+| `0x2C9EA9` | QPC | 567 | timer helper `0x2C9E90`, used by audio at sound start (`0x2FE042` stores it at `[slot+0x24]`) |
+| `0x2FE454` | timeGetTime | 96 | audio channel code |
+| `0x3589E4` | timeGetTime | 96 | `RAudioBehavior` ctor `0x3589C0` (vtable `0x57C49C`) stamps creation time at `+0x14` |
+| `0x1A5B75`, `0x1A5BBA` | timeGetTime | ~90 each | wait loop `0x1A5B40`: stores the tick in `.data 0x5FA734`, pumps tasks / sleeps until async work is done |
+| `0x3402D8`, `0x340378` | timeGetTime | 34 each | task system delays (delayed release) |
+
+### Phase 4 conclusion (2026-11-27)
+
+- **The fight simulation is deterministic** from a loaded state with the same
+  inputs: identical RNG sequence/state over 600 frames, identical per-player
+  `.data` blocks, page differences only transient and timing-related.
+- Wall-clock time leaks into memory only via audio timestamps, task delays and
+  a resource wait loop - affecting stored timestamps and when memory is
+  released, not gameplay.
+- For rollback: (1) desync detection should use the RNG state/sequence (or a
+  virtual clock during the step) rather than raw memory hashes; (2) the wait
+  loop `0x1A5B40` runs inside the battle step and may stall resimulation on
+  async loads; (3) audio must be handled separately during resimulation.
+- Side effect found and fixed: input queues pair with a kernel semaphore
+  (see above) and must stay live across loads.
+
+## Phase 5: incremental snapshots
+
+- Arena allocator `0x2ED8B0` (`__fastcall size`) = `GlobalAlloc(GMEM_FIXED,
+  size + 0x84)`, 128-aligned, raw pointer at `[result-4]`. The mod hooks it
+  first thing at init (before the game creates its heaps - verified) and
+  allocates the four arenas with `VirtualAlloc(MEM_WRITE_WATCH)`
+  (`src/mod/arena.cpp`); `[result-4]` gets a marker.
+- `src/mod/snap2.cpp`: sparse shadow of ever-written arena pages (others are
+  zero), full shadows of `.data` and the startup frame; save = pages from
+  `GetWriteWatch(RESET)` (arenas) or page compare (`.data`/frame), with
+  before-images logged into a ring when older saves must stay reachable; load =
+  revert pages dirtied since the latest save from the shadow, undo logs newest
+  first, then `ResetWriteWatch`. Locks/queues kept live as before.
+- F1/F2 use snap2 (ring 1) automatically when the arenas have write-watch.
+- Baseline (first save of a battle): ~308k ever-written pages, 1.2 GB shadow,
+  ~405 ms. Later saves: ~400-650 dirty pages per frame (96 MB Main ~230-260,
+  832 MB Device ~170-400, `.data` ~8, frame ~3; BGM and RANI arenas 0).
+- Bugs fixed on the way: (1) regions registered with the game's arena pointer
+  (+0x80) instead of the page-aligned VirtualAlloc base - every "page"
+  straddled two real pages, first F2 crashed; (2) `FindLocks` crashed when other
+  threads freed memory during the ~0.5 s scan (stale readable-page map) - reads
+  are now SEH-guarded and the crash logger ignores faults inside the mod.
+
+### Rollback stress test (F12, `src/mod/rollback.cpp`)
+
+Save into a ring of 8 every battle frame; every 60 frames load 7 saves back
+and re-simulate those frames at once with their recorded input-queue pops
+(saving along the way), then continue. Each frame's RNG calls are fingerprinted
+(slot, caller, state) on the live run and compared on re-simulation.
+
+**RNG is shared between sim and rendering.** First run: 222 of 259
+re-simulated frames mismatched - never the first re-simulated frame, always
+the ones after it. The battle step makes ~11-12 RNG calls per frame, but the
+determinism test saw ~73 calls per frame in total: the rest come from outside
+the step (effects/particles while drawing) on the same `RRandomXor32` object.
+Live, those advance the RNG between steps; re-simulation draws nothing, so the
+state drifts from the second re-simulated frame on. The F11 test could not see
+this because every run rendered identically.
+- Fix: while F12 is on, RNG calls made outside the battle step are redirected
+  to a private copy of the object (`RollbackRngRedirect`; the RNG thunk swaps
+  the saved `ecx`). `RRandomXor32` is 0x14 bytes (vtable + xorshift128 state
+  `+4..+0x10`), so a copy works with the original vtable. Only one object is
+  ever used outside the step (~1,700 redirected calls per 60 frames).
+- Result: **0 mismatches** over 224, 280 and 287 re-simulated frames in three runs.
+- Input replay now matches recorded pops per queue and hands each out once,
+  in any visit order.
+- For netplay: render-side randomness must stay off the sim RNG permanently
+  (not only during F12), or both peers must render identically.
+
+**Save cost** (per-frame ring save, averages):
+
+| Step | First run | Toolhelp fix | Now |
+|---|---|---|---|
+| Thread list (Toolhelp snapshot of every thread on the system) | 28 ms | 0 (merged) | 0 |
+| Suspend other threads | 30 ms | 1.5-1.8 ms (`NtGetNextThread`) | 0 (saves don't suspend) |
+| `GetWriteWatch` x4 arenas | 4.6 ms | 1.7 ms (small buffer) | ~0.6-1 ms (high-water bound) |
+| Page copy + `.data`/frame compare | 0.6 ms | 0.6 ms | 0.6-1.0 ms |
+| **Total save** | **63 ms** | **4.5 ms** | **1.8 ms** (max ~6) |
+| Load 7 back | 66 ms | 10-12 ms | 6-7 ms (2 ms suspend + 5 ms restore) |
+| Full rollback (load + 7 re-simulated frames + saves) | 520 ms | 38 ms | **~14-20 ms** |
+
+- **`GetWriteWatch` buffer:** each call had a ~0.75 ms fixed cost. It came from
+  the output buffer, sized for every page of the largest arena (~850 KB), not
+  from the reset (resetting only the changed span made no difference). Queries
+  now run in chunks of 8,192 entries. What remains scales with the queried
+  range (~1.2 us per MB).
+- **Query range:** each arena is queried from its start up to the heap
+  high-water mark + 256 KB, plus its last 16 pages (TLSF end sentinel); about
+  800 of 1,376 MB in total. Things that did not work on the way:
+  - "Highest page written before the baseline": nearly every arena page has
+    been written once before a fight (probably cleared at startup), so it is
+    always the end of the arena. Two tail sizes (16 and 256 pages) each just
+    moved the last written page to below the tail.
+  - "Largest never-written gap": only 10-14 pages per arena; Main has none.
+  - Pages above the high-water mark were written once but are never written
+    during a fight: every 120th save queries the whole arena to check this.
+    0 hits over many runs. If a check ever finds one, that arena goes back to
+    full queries for the session ("LIMIT TOO LOW" in the log).
+- **No thread suspension on saves:** an incremental save holds the heap and
+  audio locks with the task gate closed and only reads game memory, so it no
+  longer suspends the other threads (`[savestate] suspend_on_save=1` brings it
+  back). Query and reset are now one atomic call (`WRITE_WATCH_FLAG_RESET`):
+  with threads running, a separate reset could clear a page written in
+  between. Loads and the baseline still suspend. 0 mismatches over 791 and
+  945 re-simulated frames, F1/F2 fine. One run showed ~730 changed pages per
+  save in the 832 MB arena; with and without suspension it is ~330 in a
+  comparable fight, so that was a busier fight, not other threads writing.
+- **Single-pass load:** the first load reverted pages changed since the latest
+  save, then undid the logs one save at a time, so a page the fight writes
+  every frame was copied ~15 times in a 7-frame rollback. Now each page's
+  final source is worked out first (`Region::mark`: the shadow, or the
+  before-image from the oldest undone log containing it), then each page is
+  written once (and its shadow, for logged pages). The list of touched pages
+  is VirtualAlloc'd at baseline - loads run with threads suspended and must
+  not call malloc. Load 11-15 ms -> 6-7 ms.
+- **Bug: second baseline missed most of the arena (two crashes).** A baseline
+  finds written pages with `GetWriteWatch(RESET)`, which only reports writes
+  since the last reset. The first baseline of a session saw ~300k pages; a
+  second one (F1 then F12 changes the ring size, or a new fight) saw ~7,600.
+  Pages it missed counted as zero, and the first time one was reverted, zeros
+  went over live objects (null vtable crashes during the battle step). These
+  crashes were first blamed on the single-pass load and then on unsuspended
+  saves; F12 had always been the first save of a session before. Fix:
+  `snap2.cpp` keeps a per-arena "ever written" map for the session (filled
+  from each snapshot's shadow slots on drop), and every baseline copies those
+  pages too. A baseline that runs out of shadow memory now aborts instead of
+  silently leaving pages out.
+- **Rare desync, unexplained:** in one 9,400-frame run, 2 of 156 rollbacks
+  desynced (5 frames). Each time a re-simulated frame made one extra RNG call
+  at its end, from `0x22F30C` in `LCharacter` vfunc 9 (`0x22F1B0`). That vfunc
+  adds `[+0xA70]` to an accumulator `[+0xA98]`, runs whole ticks, then draws
+  one random number, once per character per frame. One more call from then on
+  means an extra character-type object, or a character updated twice, during
+  re-simulation only. It has not recurred in ~600 rollbacks since. The F12
+  test now dumps both call lists with the caller's object and vtable when
+  call counts differ.
+- **Load is still the largest part of a rollback** (6-7 ms of ~16): ~2 ms
+  suspending threads, ~5 ms restoring ~2,800 pages.
+
 Tools: `tools\threadsnap.ps1` suspends each thread of the running game for a
 moment and prints EIP + call chain (works while the game is frozen).
 
@@ -373,7 +583,9 @@ moment and prints EIP + call chain (works while the game is frozen).
 
 During battle, a global `RRandomXor32` in `.data` at RVA `0x5E2428` gets
 `v11` (`0x34F790`) called 25-40x per frame from `0x2DA460`. A second instance at
-`0x5E243C` is used rarely. Both must be part of any savestate.
+`0x5E243C` is used rarely. Both must be part of any savestate. The same object
+is also used outside the battle step (rendering), see the rollback stress test
+under Phase 5.
 
 ## Other classes of interest
 

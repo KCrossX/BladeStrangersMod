@@ -15,6 +15,10 @@ void BattleToggleDouble();
 
 // The running LGameMode_battle object, or nullptr when not in a battle.
 void* BattleCurrent();
+// One battle step without any hook logic (rollback resimulation).
+int BattleRawStep(void* self);
+// Runs the input latch once more for every RInput updated this frame.
+void BattleAdvanceInputs();
 // True while the render thread is inside the battle update (one sim step).
 bool BattleInStep();
 // Number of battle steps run in the current battle (sim frame index).

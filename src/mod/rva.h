@@ -15,11 +15,16 @@ constexpr uint32_t kDrawCallback = 0x2B3520;
 constexpr uint32_t kSwapWrapper = 0x302B50;
 
 constexpr uint32_t kCurrentModeGlobal = 0x5F0878;  // LMode* of the running game mode (data)
+constexpr uint32_t kInputQueuePop = 0x2CA770;  // bool thiscall(queue, State* out) ret 4; 5-slot ring, 0x34-byte states
 constexpr uint32_t kInputUpdate = 0x2CA560;     // RInput::update latch, void __thiscall(this)
 constexpr uint32_t kBattleUpdate = 0x0DBC50;    // LGameMode_battle::v4
 constexpr uint32_t kBattleVtable = 0x5441C4;
 
 constexpr uint32_t kTaskPump = 0x3407C0;  // run queued tasks for a thread, thiscall(threadRecord)
+
+constexpr uint32_t kArenaAlloc = 0x2ED8B0;  // __fastcall(size): GlobalAlloc(0, size+0x84), 128-aligned, raw at [p-4]
+
+constexpr uint32_t kGameTimer = 0x2C9EE0;  // microseconds since start (QPC based), uint64 cdecl()
 
 constexpr uint32_t kCrtAbort = 0x3FEFF5;  // CRT abort() -> __fastfail(7); called by TLSF integrity checks
 

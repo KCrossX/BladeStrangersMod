@@ -67,8 +67,10 @@ void Drop() {
 }
 
 // Before the game modifies the buffer bound to `target`.
+bool g_enabled = true;  // off during the rollback stress test
+
 void MaybeBackup(unsigned target) {
-    if (!GlJournalActive() || !g_getSubData || !g_getParam || !g_getIntegerv) return;
+    if (!g_enabled || !GlJournalActive() || !g_getSubData || !g_getParam || !g_getIntegerv) return;
     unsigned binding = BindingFor(target);
     if (!binding) return;
     int buf = 0;
@@ -183,6 +185,10 @@ void BufBackupOnFrame() {
 }
 
 void BufBackupOnSave() { Drop(); }
+void BufBackupEnable(bool on) {
+    g_enabled = on;
+    if (!on) Drop();
+}
 
 void BufBackupOnLoad() {
     if (!g_num || !g_bind || !g_realBufferData) {

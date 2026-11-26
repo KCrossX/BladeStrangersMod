@@ -33,6 +33,7 @@ using PfnGetTexImage = void(__stdcall*)(unsigned target, int level, unsigned fmt
 using PfnGetTexLevelParameteriv = void(__stdcall*)(unsigned target, int level, unsigned pname, int* out);
 using PfnBindBuffer = void(__stdcall*)(unsigned target, unsigned buf);
 
+bool g_enabled = true;  // off during the rollback stress test (per-frame readbacks are too slow)
 PfnTexImage2D g_texImage = nullptr;
 PfnTexSubImage2D g_texSubImage = nullptr;
 PfnGetIntegerv g_getIntegerv = nullptr;
@@ -133,7 +134,7 @@ void PopPixelStore(const PixelStore& s) {
 // Called just before the game modifies the texture currently bound to
 // GL_TEXTURE_2D, using the game's own format/type for the readback.
 void MaybeBackup(unsigned target, int level, unsigned fmt, unsigned type) {
-    if (!GlJournalActive() || target != GL_TEXTURE_2D || level != 0) return;
+    if (!g_enabled || !GlJournalActive() || target != GL_TEXTURE_2D || level != 0) return;
     if (!g_glLoaded) LoadGl();
     if (!g_getIntegerv || !g_getTexImage || !g_getTexLevel || !g_pixelStorei) return;
     int tex = 0;
@@ -185,6 +186,10 @@ void TexBackupInstall() {
 }
 
 void TexBackupOnSave() { DropBackups(); }
+void TexBackupEnable(bool on) {
+    g_enabled = on;
+    if (!on) DropBackups();
+}
 
 void TexBackupOnLoad() {
     if (!g_numBackups) return;
