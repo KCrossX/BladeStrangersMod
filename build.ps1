@@ -1,0 +1,48 @@
+# Builds build\winmm.dll (32-bit) with MSVC. Pass -Install to copy it into game\.
+param([switch] $Install, [switch] $Debug)
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vs) { throw 'No Visual Studio with x86 C++ tools found' }
+$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+
+$out = Join-Path $root 'build'
+New-Item -ItemType Directory -Force $out | Out-Null
+
+$sources = @(
+    'src\proxy\proxy.cpp', 'src\proxy\winmm_forwards.cpp',
+    'src\mod\main.cpp', 'src\mod\log.cpp', 'src\mod\iat.cpp', 'src\mod\winmm_wraps.cpp',
+    'src\mod\hooks.cpp'
+) | ForEach-Object { "`"$(Join-Path $root $_)`"" }
+
+$opt = if ($Debug) { '/Od /Zi' } else { '/O2 /Zi' }
+
+# MinHook (vendored at third_party\minhook, v1.3.4) built as a static lib.
+$mh = Join-Path $root 'third_party\minhook'
+$mhObj = Join-Path $out 'minhook'
+New-Item -ItemType Directory -Force $mhObj | Out-Null
+$mhSources = @('src\buffer.c', 'src\hook.c', 'src\trampoline.c', 'src\hde\hde32.c') |
+    ForEach-Object { "`"$(Join-Path $mh $_)`"" }
+$mhBuild = "cl /nologo /c /W3 /MT $opt /Fo`"$mhObj\\`" /Fd`"$mhObj\\`" $($mhSources -join ' ') && " +
+           "lib /nologo /OUT:`"$out\minhook.lib`" `"$mhObj\*.obj`""
+
+$cl = "cl /nologo /std:c++17 /W4 /EHsc /MT $opt /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE " +
+      "/I`"$mh\include`" /Fo`"$out\\`" /Fd`"$out\\`" /LD $($sources -join ' ') " +
+      "/link /DEF:`"$root\src\proxy\winmm.def`" /OUT:`"$out\winmm.dll`" /PDB:`"$out\winmm.pdb`" /IMPLIB:`"$out\winmm.lib`" /DEBUG /INCREMENTAL:NO " +
+      "`"$out\minhook.lib`" kernel32.lib user32.lib"
+
+$env:PATH = "$(Split-Path $vswhere);$env:PATH"   # vcvarsall calls vswhere itself
+$ErrorActionPreference = 'Continue'              # cl writes diagnostics to stderr
+cmd /c "`"$vcvars`" x86 >nul 2>&1 && $mhBuild 2>&1 && $cl 2>&1"
+$code = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($code -ne 0) { throw "Build failed ($code)" }
+"Built $out\winmm.dll"
+
+if ($Install) {
+    Copy-Item "$out\winmm.dll" (Join-Path $root 'game\winmm.dll') -Force
+    Copy-Item "$out\winmm.pdb" (Join-Path $root 'game\winmm.pdb') -Force
+    "Installed to game\winmm.dll"
+}

@@ -1,0 +1,10 @@
+# Game files (copyrighted, ~1.9 GB) - never commit
+/game/
+/build/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+/analysis/
+/tools/steamless/
