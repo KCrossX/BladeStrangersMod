@@ -19,6 +19,7 @@ void RollbackToggle();
 // Which part of the frame update is running: 1 GameApp::v7 (mode update,
 // contains the battle step), 2 GameApp::v8 (object update), 0 elsewhere.
 int RollbackFramePhase();
+int RollbackTakeFramesThisFrame();  // frames re-simulated since the last call (overlay graph)
 bool RollbackInResim();  // inside a re-simulated frame (F12 test)
 unsigned RollbackCurrentFrame();  // F12 test frame being simulated
 bool RollbackActive();

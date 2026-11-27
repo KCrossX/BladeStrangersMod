@@ -76,6 +76,7 @@ bool g_inResim = false;    // inside a re-simulated frame (GameApp::v7 replay)
 bool g_diag = false;
 bool g_battleFinished = false;  // a battle step returned 1 (mode finished)
 int g_phase = 0;           // 1 inside GameApp::v7 (mode update), 2 inside v8, 0 elsewhere
+int g_rolledThisFrame = 0; // frames re-simulated since the last overlay sample
 DWORD g_mainTid = 0;       // render thread (sets on start)
 unsigned g_injectFrame = 0;
 int g_injectCursor = 0;
@@ -503,6 +504,11 @@ void RollbackInstall(const wchar_t* iniPath) {
 
 void RollbackToggle() { g_requestToggle = true; }
 int RollbackFramePhase() { return g_phase; }
+int RollbackTakeFramesThisFrame() {
+    int n = g_rolledThisFrame;
+    g_rolledThisFrame = 0;
+    return n;
+}
 unsigned RollbackCurrentFrame() { return g_frame; }
 bool RollbackInResim() { return g_inResim; }
 bool RollbackActive() { return g_active; }
@@ -640,6 +646,7 @@ void RollbackModeUpdate(void* app) {
             }
         }
         QueryPerformanceCounter(&c);
+        g_rolledThisFrame += kBack;  // overlay graph
         AudioRollbackDone();  // stop sounds the corrected frames never started
         // Back at frame n: its latch (recorded live this frame) and save.
         ReplayLatch(n);

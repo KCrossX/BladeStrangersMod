@@ -3,6 +3,8 @@
 #include "../proxy/proxy.h"
 #include "arena.h"
 #include "audio.h"
+#include "overlay.h"
+#include "version.h"
 #include "battle.h"
 #include "allocprof.h"
 #include "crashlog.h"
@@ -131,7 +133,11 @@ void OnFrame() {
         if (KeyPressed(VK_F8)) BattleToggleDouble();
         if (KeyPressed(VK_F9)) LatencyToggleFinish();
         if (KeyPressed(VK_F10)) PacingCycle();
+        if (KeyPressed(VK_INSERT)) OverlayToggleStats();
     }
+    // One rollback-graph sample per presented frame during fights (frames
+    // re-simulated this frame; the F12 test for now, netplay later).
+    if (BattleCurrent()) OverlayPushRollback(RollbackTakeFramesThisFrame());
     MemScanOnFrame();
     AllocProfOnFrame();
     GlJournalOnFrame();
@@ -148,9 +154,16 @@ void OnFrame() {
     BattleOnFrame(g_frame);
 }
 
+bool g_unsupported = false;  // game.exe is not the build rva.h was made for
+
 BOOL WINAPI Hook_SwapBuffers(HDC dc) {
+    if (g_unsupported) {  // only the warning
+        OverlayDraw(dc);
+        return g_realSwapBuffers(dc);
+    }
     OnFrame();
     PacingOnFrame();
+    OverlayDraw(dc);
     LatencyBeforeSwap();
     BOOL r = g_realSwapBuffers(dc);
     LatencyAfterSwap();
@@ -158,7 +171,8 @@ BOOL WINAPI Hook_SwapBuffers(HDC dc) {
 }
 
 BOOL WINAPI Hook_wglSwapBuffers(HDC dc) {
-    OnFrame();
+    if (!g_unsupported) OnFrame();
+    OverlayDraw(dc);
     return g_realWglSwapBuffers(dc);
 }
 
@@ -176,9 +190,17 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     QueryPerformanceCounter(&g_lastStat);
 
     g_game = GetModuleHandleW(nullptr);
-    Log("bsmod loaded. game.exe base = %p (static base 0x00400000)", g_game);
-    HooksInit();
-    ArenaInstall();  // first: must be in place before the game creates its heaps
+    Log("%s v%s loaded. game.exe base = %p (static base 0x00400000)", kModName, kModVersion, g_game);
+    OverlayInstall(ini);
+
+    // Every address in rva.h belongs to one game build: on any other build,
+    // install nothing but the on-screen warning.
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_game);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<BYTE*>(g_game) + dos->e_lfanew);
+    DWORD stamp = nt->FileHeader.TimeDateStamp;
+    g_unsupported = stamp != kSupportedPeTimestamp;
+    if (!g_unsupported) HooksInit();
+    if (!g_unsupported) ArenaInstall();  // first: must be in place before the game creates its heaps
 
     g_realSwapBuffers = reinterpret_cast<SwapBuffersFn>(
         HookIat(g_game, "GDI32.dll", "SwapBuffers", reinterpret_cast<void*>(&Hook_SwapBuffers)));
@@ -187,6 +209,13 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     Log("IAT hook GDI32!SwapBuffers: %s", g_realSwapBuffers ? "ok" : "not imported");
     Log("IAT hook OPENGL32!wglSwapBuffers: %s", g_realWglSwapBuffers ? "ok" : "not imported");
     if (!g_realSwapBuffers && !g_realWglSwapBuffers) Log("WARNING: no present hook installed; frame counter disabled");
+    if (g_unsupported) {
+        Log("UNSUPPORTED game build: PE timestamp %lu, this mod is for %lu - mod inactive (on-screen warning only)",
+            stamp, kSupportedPeTimestamp);
+        OverlaySetUnsupported(stamp);
+        return TRUE;
+    }
+    Log("game build check: PE timestamp %lu - supported", stamp);
 
     CrashLogInstall();
     GlJournalInstall();
