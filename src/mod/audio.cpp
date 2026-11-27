@@ -239,12 +239,101 @@ void AudioKeepCapture() {
 // they have not started yet.
 int g_epoch = 1;
 int g_chanStamp[32];
+extern uintptr_t g_chanData[32];
+bool ChannelPlaying(int idx);
 
-void AudioOnSave() { ++g_epoch; }
+// What was playing at each save: a sound that finishes after the save
+// releases its sound data live, but a load restores the count from before
+// that release, so the data is never freed. The fight creates sound data per
+// play (0x298240) and its voices apparently wait for those to go: after a
+// few dozen rollbacks characters stopped speaking. Loads replay the lost
+// releases (AudioAfterLoad).
+struct SaveSet {
+    int epoch;
+    int n;
+    uintptr_t data[32];
+    int8_t ch[32];
+};
+SaveSet g_saveSets[16];  // by epoch % 16
+uintptr_t g_toRelease[32];
+int g_numToRelease = 0;
+unsigned g_statReleased = 0, g_statReleaseBad = 0;
+
+// Sound data a channel is playing ([ch+4]), or 0.
+uintptr_t ChannelData(int idx) {
+    BYTE* mgr = Manager();
+    if (!mgr || !ChannelPlaying(idx)) return 0;
+    BYTE* ch = *reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * idx);
+    return *reinterpret_cast<uintptr_t*>(ch + 4);
+}
+
+void AudioOnSave() {
+    ++g_epoch;
+    SaveSet& s = g_saveSets[g_epoch % 16];
+    s.epoch = g_epoch;
+    s.n = 0;
+    for (int i = 0; i < 32; ++i) {
+        uintptr_t d = ChannelData(i);
+        if (!d) continue;
+        s.ch[s.n] = (int8_t)i;
+        s.data[s.n++] = d;
+    }
+}
+
+// Before a load to save `target`: sounds playing at that save that are no
+// longer playing (or replaced) have finished since; the restore undid what
+// finishing did to their sound data.
+void CollectReleases(int target) {
+    g_numToRelease = 0;
+    const SaveSet& s = g_saveSets[target % 16];
+    if (s.epoch != target) return;
+    for (int k = 0; k < s.n; ++k) {
+        if (ChannelData(s.ch[k]) == s.data[k]) continue;  // still the same sound
+        if (g_numToRelease < 32) g_toRelease[g_numToRelease++] = s.data[k];
+    }
+}
+
+// Replays, on the restored sound data, what a channel's end does to it: the
+// channel cleanup (0x2FEA10) decrements the playing-instance counters at
+// +0x3C and +0x40 (if above zero, under lock 0x61F040) - the voice system
+// waits for these, so losing them silenced characters for good - and then the
+// reference is released (as at the end of play, 0x2F5E07).
+int AudioAfterLoad() {
+    static uintptr_t vt = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + 0x565270;  // RSoundData
+    auto lock = static_cast<CRITICAL_SECTION*>(GameRva(rva::kSoundDataLock));
+    auto instLock = static_cast<CRITICAL_SECTION*>(GameRva(rva::kSoundInstanceLock));
+    int done = 0;
+    for (int k = 0; k < g_numToRelease; ++k) {
+        uintptr_t obj = g_toRelease[k];
+        if (*reinterpret_cast<uintptr_t*>(obj) != vt || *reinterpret_cast<LONG*>(obj + 4) <= 0) {
+            ++g_statReleaseBad;
+            continue;
+        }
+        EnterCriticalSection(instLock);
+        for (int off = 0x3C; off <= 0x40; off += 4) {
+            LONG* c = reinterpret_cast<LONG*>(obj + off);
+            if (*c > 0) --*c;
+        }
+        LeaveCriticalSection(instLock);
+        // The game's own release (as at the end of play, 0x2F5E07).
+        EnterCriticalSection(lock);
+        LONG left = --*reinterpret_cast<LONG*>(obj + 4);
+        LeaveCriticalSection(lock);
+        if (left == 0) {
+            using DelFn = void(__fastcall*)(void* self, void* edx, int flags);
+            (*reinterpret_cast<DelFn**>(obj))[0](reinterpret_cast<void*>(obj), nullptr, 1);
+        }
+        ++done;
+    }
+    g_numToRelease = 0;
+    g_statReleased += done;
+    return done;
+}
 
 int AudioStopNewerThan(int back) {
     BYTE* mgr = Manager();
     int target = g_epoch - back;
+    CollectReleases(target);
     int stopped = 0;
     if (mgr) {
         auto stop = reinterpret_cast<ChannelStopFn>(GameRva(rva::kAudioChannelStop));
@@ -407,6 +496,12 @@ void AudioDumpLayout() {
 
 void AudioProbeReport(const char* what) {
     AllocProfAudioReport();
+    if (g_statReleased || g_statReleaseBad) {
+        Log("audio through loads: %u sound-data releases replayed (sounds that ended between save and load), %u "
+            "skipped (not sound data any more)",
+            g_statReleased, g_statReleaseBad);
+        g_statReleased = g_statReleaseBad = 0;
+    }
     if (g_statSkipped || g_statStopped || g_statComp || g_statBad) {
         Log("audio through rollbacks: %u re-simulated plays skipped (already playing), %u mispredicted sounds stopped, "
             "%u references given back after a restore, %u kept sounds whose data was gone",

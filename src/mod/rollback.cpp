@@ -69,6 +69,11 @@ bool g_requestToggle = false;
 unsigned g_frame = 0;      // next sim frame to step
 bool g_injecting = false;  // resimulation: pops come from the history
 bool g_inResim = false;    // inside a re-simulated frame (GameApp::v7 replay)
+// [rollback] diagnostics: the desync-hunt traces (caller stack walks, LEffect
+// and afterimage traces, clock and outside-latch input traces, and the
+// pages-written-between-frames report, which queries every arena once more
+// per frame). ~1.5 ms per frame; the RNG check itself always runs.
+bool g_diag = false;
 bool g_battleFinished = false;  // a battle step returned 1 (mode finished)
 int g_phase = 0;           // 1 inside GameApp::v7 (mode update), 2 inside v8, 0 elsewhere
 DWORD g_mainTid = 0;       // render thread (sets on start)
@@ -181,19 +186,22 @@ void Stop(const char* why) {
     BufBackupEnable(true);
     Log("rollback test: stopped (%s) after %u frames, %d rollbacks, %d resimulated frames checked, %d RNG mismatches",
         why, g_frame, g_rollbacks, g_checked, g_mismatch);
-    Log("rollback test: input pops lost over the per-frame limit %u, made outside the input latch %u; replay: "
-        "recorded but not asked for %u, asked with nothing recorded %u",
-        g_totalOverflow, g_totalOutside, g_totalUnused, g_totalExtra);
-    LogOutsidePops();
-    LogAfter();
-    Snap2DiagReport(40);
-    static const char* const kClk[] = {"game timer", "QueryPerformanceCounter", "timeGetTime", "GetTickCount"};
-    Log("rollback test: clock reads inside the fight step (%d call sites; counts live / re-simulated, over %u "
-        "frames and %d re-simulated):",
-        g_numClockSites, g_frame, g_checked);
-    for (int i = 0; i < g_numClockSites; ++i)
-        Log("    0x%06X  %-24s %7u / %u", g_clockSites[i].caller, kClk[g_clockSites[i].api & 3], g_clockSites[i].live,
-            g_clockSites[i].resim);
+    Log("rollback test: input pops lost over the per-frame limit %u; replay: recorded but not asked for %u, asked "
+        "with nothing recorded %u",
+        g_totalOverflow, g_totalUnused, g_totalExtra);
+    if (g_diag) {
+        Log("rollback test: input pops made outside the input latch %u", g_totalOutside);
+        LogOutsidePops();
+        LogAfter();
+        Snap2DiagReport(40);
+        static const char* const kClk[] = {"game timer", "QueryPerformanceCounter", "timeGetTime", "GetTickCount"};
+        Log("rollback test: clock reads inside the fight step (%d call sites; counts live / re-simulated, over %u "
+            "frames and %d re-simulated):",
+            g_numClockSites, g_frame, g_checked);
+        for (int i = 0; i < g_numClockSites; ++i)
+            Log("    0x%06X  %-24s %7u / %u", g_clockSites[i].caller, kClk[g_clockSites[i].api & 3],
+                g_clockSites[i].live, g_clockSites[i].resim);
+    }
     BeepAsync(g_mismatch ? 400 : 1000, 100, 2);
 }
 
@@ -239,7 +247,7 @@ using EffectFn = void*(__fastcall*)(void* self, void* edx);
 EffectFn g_effectCtor = nullptr, g_effectDtor = nullptr;
 
 void NoteEffect(int kind, void* self) {
-    if (!g_active || GetCurrentThreadId() != g_mainTid) return;
+    if (!g_diag || !g_active || GetCurrentThreadId() != g_mainTid) return;
     EffectEvent& e = g_effectEv[g_effectEvN++ % kEffectEvents];
     e.frame = g_frame;
     e.kind = (uint8_t)kind;
@@ -307,7 +315,7 @@ void __fastcall Hook_AppLate(void* self, void* edx, float arg) {
     rec.haveLate = true;
     rec.lateArg = arg;
     g_appSelf = self;
-    Snap2DiagStepEnd();  // next save reports pages written outside step + v8
+    if (g_diag) Snap2DiagStepEnd();  // next save reports pages written outside step + v8
 }
 
 void ReplayLate(unsigned frame) {
@@ -436,7 +444,7 @@ using ThisFn = void(__fastcall*)(void* self, void* edx);
 ThisFn g_afterOn = nullptr, g_afterReset = nullptr;
 
 void NoteAfter(int fn) {
-    if (!g_active || GetCurrentThreadId() != g_mainTid) return;
+    if (!g_diag || !g_active || GetCurrentThreadId() != g_mainTid) return;
     void* frames[8] = {};
     USHORT got = RtlCaptureStackBackTrace(1, 8, frames, nullptr);
     static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -484,6 +492,8 @@ void RollbackInstall(const wchar_t* iniPath) {
     HookGame(0x22C240, &Hook_AfterReset, &g_afterReset, "afterimage reset");
     g_renderRngAlways = GetPrivateProfileIntW(L"rollback", L"render_rng", 1, iniPath) != 0;
     g_autoTest = GetPrivateProfileIntW(L"rollback", L"auto_test", 1, iniPath) != 0;
+    g_diag = GetPrivateProfileIntW(L"rollback", L"diagnostics", 0, iniPath) != 0;
+    Log("rollback: test diagnostics %s (diagnostics=%d)", g_diag ? "on" : "off", g_diag ? 1 : 0);
     if (g_autoTest) Log("rollback: the F12 test starts automatically in every fight (auto_test=1)");
     Log("rollback: drawing-side random numbers use a private copy %s",
         g_renderRngAlways ? "in every fight" : "only during the F12 test");
@@ -689,7 +699,7 @@ bool RollbackPop(void* queue, void* out, bool (*realPop)(void* queue, void* out)
     if (!BattleInLatch()) {
         ++rec.outsideLatch;
         ++g_totalOutside;
-        NoteOutsidePop(queue, r);
+        if (g_diag) NoteOutsidePop(queue, r);
     }
     if (rec.numPops >= kMaxPops) {
         ++rec.overflow;
@@ -711,7 +721,7 @@ void RollbackNoteRng(int slot, unsigned ret, unsigned state, unsigned callerEsi)
         // Second game return address: skip mod frames and the first game frame (`ret`).
         uint32_t ret2 = 0;
         void* frames[12] = {};
-        USHORT got = RtlCaptureStackBackTrace(0, 12, frames, nullptr);
+        USHORT got = g_diag ? RtlCaptureStackBackTrace(0, 12, frames, nullptr) : 0;
         static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         bool seen = false;
         for (int i = 0; i < got; ++i) {
@@ -737,7 +747,7 @@ void RollbackNoteRng(int slot, unsigned ret, unsigned state, unsigned callerEsi)
 }
 
 void RollbackNoteClock(int api, unsigned caller) {
-    if (!g_active || !BattleInStep() || GetCurrentThreadId() != g_mainTid) return;
+    if (!g_diag || !g_active || !BattleInStep() || GetCurrentThreadId() != g_mainTid) return;
     if (g_numClocks < (unsigned)kMaxClocks) g_clocks[g_numClocks] = {(uint8_t)api, caller};
     ++g_numClocks;
     int i = 0;

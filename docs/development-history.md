@@ -2,8 +2,9 @@
 
 Status as of 2026-11-27: **savestates (F1/F2) work in training mode, the
 fight simulation is verified deterministic (Phase 4), and a rollback stress
-test (F12) runs desync-free (0 in 861 rollbacks) at ~1.5 ms per save and
-~16 ms per 7-frame rollback (Phase 5, in progress).**
+test (F12) runs desync-free with sound at ~1.2–1.6 ms per save and ~12–22 ms
+per 7-frame rollback (Phase 5, done except shrinking the snapshot copy).**
+Next: Phase 6, netplay.
 
 This document is the narrative: what was built, what we learned about the game,
 what went wrong and why. Raw addresses, struct offsets and tables live in
@@ -26,7 +27,7 @@ The original phase plan, with status:
 | 2 | Control per-frame input | Mostly done (input latch gated per sim step) |
 | 3 | Savestate v1 (training-mode quality) | **Done** |
 | 4 | Determinism test: save, replay inputs, load, replay, compare hashes | **Done** — sim deterministic |
-| 5 | Savestate v2: small and fast enough for rollback (< 1–2 ms) | **In progress** — 1.8 ms per save, ~16 ms per 7-frame rollback |
+| 5 | Savestate v2: small and fast enough for rollback (< 1–2 ms) | **Done** (one optional item left) — ~1.2–1.6 ms per save, ~12–22 ms per 7-frame rollback, live audio |
 | 6 | Rollback (GGPO-style) over the game's Steam P2P transport | Planned |
 | 7 | Polish: audio during resimulation, input delay setting, stats | Planned |
 
@@ -203,6 +204,26 @@ system, GPU objects and GL state.
     before v7, and replay latch, v7 and v8 for each re-simulated frame. Result:
     **0 desyncs in 861 rollbacks** over 7 fights.
 
+  - **Live audio.** Saves and loads used to stop every sound, music
+    included. Now the audio system's own memory lives outside the main
+    heap (allocations made under the audio lock go to the CRT heap), the
+    audio manager, its channels and its fade/stop list are kept as they are
+    through a load, and a load stops only the sounds that started after the
+    save being loaded. Three failed attempts on the way: keeping every sound
+    playing corrupted the heap, because the fight creates a new sound-data
+    object for every sound it plays and those don't exist after the restore;
+    the fade/stop list's globals were rewound (crash); and characters' voices
+    faded out over a few rollback fights, because a sound ending lowers
+    "playing" counters in its sound data and the restore undid that. Loads now
+    replay that cleanup. Result: 4 F12 fights with full voices, no crash.
+    Saves and loads also work from the controller (stick clicks).
+  - **GPU state:** rollback restores GL object lifetimes and GL state, not
+    texture/buffer contents (that would mean reading textures back every
+    frame). The user saw no glitches in HUD-heavy F12 fights: the HUD and
+    text rebuild themselves when values change. Nothing more needed.
+  - The desync-hunt diagnostics went behind a switch (`diagnostics=0`).
+    Without them: ~1.2–1.6 ms per save, ~12–22 ms per 7-frame rollback.
+
 ### Side quest — sluggish controls
 The user felt the character was sluggish. Measurement showed the game is
 light (whole update 0.3–0.7 ms) and the problem is presentation latency and
@@ -361,7 +382,7 @@ The savestate is dropped automatically when the battle ends.
 | `src/mod/memscan.*` | F4 one-frame memory diff |
 | `src/mod/allocprof.*` | F5 allocation profiler; per-heap high-water marks |
 | `src/mod/savestate.*` | F1/F2 savestate core |
-| `src/mod/audio.*` | Audio quarantine (stop all channels) |
+| `src/mod/audio.*` | Live audio through loads (kept state, per-save sound records, replayed cleanup), audio probe |
 | `src/mod/taskgate.*` | Task gate around the engine task pump |
 | `src/mod/stability.*` | Mid-transition detection |
 | `src/mod/gljournal.*` | Deferred GL deletes |
@@ -376,40 +397,36 @@ The savestate is dropped automatically when the battle ends.
 
 **Hotkeys:** F1 save · F2 load · F3 stack log · F4 memory diff · F5 allocation
 profile · F6 pause · F7 frame advance · F8 double speed · F9 glFinish ·
-F10 cycle pacing · F11 determinism test · F12 rollback stress test. Low beep =
-request refused (see log).
+F10 cycle pacing · F11 determinism test · F12 rollback stress test. Controller:
+right stick click = save, left stick click = load. Low beep = request refused
+(see log).
 
 ---
 
 ## 9. Known limitations
 
-- **Rollback cost:** ~1.5–1.8 ms per save (was ~200 ms in v1), ~16 ms for a
-  7-frame rollback (about one frame at 60 fps), of which loading is 4–6 ms.
-  The F12 test's diagnostics add ~1.5 ms per frame while it runs.
+- **Rollback cost:** ~1.2–1.6 ms per save (was ~200 ms in v1), ~12–22 ms for
+  a 7-frame rollback (about one frame at 60 fps), of which loading is 2.5–6 ms.
 - The rollback test runs in training and local Versus only; nothing is
   networked yet.
-- The render-side RNG copy is only active during F12; netplay needs it always.
-- Shadow memory for snapshots is ~1.2 GB of address space.
-- The F12 test turns off texture/buffer backups and stops sounds on each save,
-  so it shows the sim, not polished visuals or audio.
-- Sounds cut on every save/load (by design of the audio quarantine). Music may
-  not come back until the next round.
-- Not restored on the GPU: render-to-texture (FBO) contents, compressed/3D
-  textures, mip levels other than 0.
-- Saving is refused for half a second around heavy transitions (restart, big
-  effects).
-- Memory: snapshot buffers take ~780 MB of address space; fine with the game's
-  Large Address Aware flag, but nothing to spare.
-- Tested in training mode only, single PC.
+- Shadow memory for snapshots is ~1.2 GB of address space, and the first save
+  of a fight takes ~0.3 s.
+- Audio: a load stops sounds started after the loaded save (correct for F2);
+  under rollback, sounds started in the rewound frames restart.
+- GPU contents are not restored under rollback (no visible effect). For
+  F1/F2: render-to-texture (FBO) contents, compressed/3D textures and mip
+  levels other than 0 are not restored.
+- F1/F2 saving is refused for half a second around heavy transitions
+  (restart, big effects).
+- Tested on a single PC.
 - All addresses are for one game build (PE timestamp 1617093048).
 
 ## 10. Next steps
 
 1. ~~Phase 4 — determinism test~~ — done; see the timeline.
-2. **Phase 5 — fast savestate** (in progress): dirty-page snapshots done and
-   desync-free under F12 with the whole frame update (GameApp v7 + v8) as the
-   rollback unit. Remaining: audio and GPU state during re-simulation (F12
-   still stops sounds and turns off GPU backups), shrink the 1.2 GB shadow,
-   trim the test's diagnostics.
+2. **Phase 5 — fast savestate**: done except one optional item. Dirty-page
+   snapshots, desync-free re-simulation of the whole frame update (GameApp
+   v7 + v8), live audio, GPU state checked, diagnostics behind a switch.
+   Optional: shrink the 1.2 GB shadow.
 3. **Phase 6 — rollback** over the game's existing Steam P2P lobby/transport,
    injecting remote input at `RNetInput`'s latch hook point.

@@ -250,7 +250,8 @@ Bug history:
   a dummy): under the audio lock, voice `Stop` -> `GetState` ->
   `FlushSourceBuffers` -> `DestroyVoice`, delete the callback (`0x2FDE10`),
   `[ch+0x28] = 0`, cleanup `0x2FEA10`.
-- Savestate audio quarantine (`src/mod/audio.cpp`): stop all 32 channels
+- (Phase 3; replaced in Phase 5 by live audio, see "Live audio through
+  saves, loads and rollbacks".) Savestate audio quarantine (`src/mod/audio.cpp`): stop all 32 channels
   before every save and every load, and hold the audio lock (taken before
   heap locks, matching the game's order) during the copy; the audio lock's
   own bytes are always kept live.
@@ -633,6 +634,96 @@ Still running in every F12 test (diagnostic cost ~1.5 ms per frame): RNG
 call lists with callers, clock reads per step, input pop counts, `LEffect`
 lifetime, afterimage reset callers, pages written between frames.
 `[rollback] auto_test=1` starts the test 1 s into every fight.
+
+### Live audio through saves, loads and rollbacks (2026-11-27)
+
+Before: every save and load stopped all 32 channels (Phase 3 quarantine),
+music included. Now (`[savestate] audio_private=1`, `audio_live=1`):
+
+**How the fight plays sounds** (probe over normal fights, F12 off):
+- `0x2F5D50` play on channel: `thiscall(mgr, idx, RSoundData*, ?, ?)`,
+  `ret 0x10`, returns bool, floats in xmm2/xmm3. No handle comes back.
+- Nearly all starts happen inside the battle step: `0x2988A4` (channels
+  6-13, hits/effects), `0x298D75` (channels 2-5, voices); channel 0 is music
+  (`0x2984C4`, stopped by `0x2E709D`). ~1 start per 6 frames.
+- Stops come from the audio system itself (`0x35897C`, end of sound),
+  outside the frame update.
+- **`RSoundData` (vtable `0x565270`) is created per play** by the fight
+  (`0x298240`, called from dozens of character sites), in Main.
+- Channel start `0x2FDE70` keeps the data at `[ch+4]` and increments its
+  playing-instance counters `[data+0x3C]` and `[data+0x40]`; channel cleanup
+  `0x2FEA10` decrements them (only if > 0, under lock `0x61F040`). The
+  reference count is `[data+4]` under lock `0x61DEF0`; release = decrement,
+  at zero call vfunc 0 with 1 (`0x2F5E07`).
+
+**Where audio state lives:**
+- Audio manager: a local of the startup function (startup stack frame), at
+  `ebp-0x3BCC`; pointer arrays `+0x08` (play) and `+0x88` (stop) both point
+  at 16 channel objects of 0x34 bytes, also in that frame; lock `+0x108`.
+- Active audio behaviours (`RAudioBehavior_fade` / `_stop`, created by
+  `0x358990`): list head/tail/count are `.data` globals `0x5EA7E8..0x5EA7F0`,
+  walked every frame by appUpdate (`0x2B2A31`).
+- Per-sound objects (XAudio2 callback `0x2FE096`, behaviours `0x2FE430`,
+  `0x2FE8C1`) are allocated with the audio lock held.
+
+**What the mod does:**
+1. Main-heap allocations made while the current thread holds the audio lock
+   come from the game's CRT `malloc` (`0x3FA430`) instead, with `[p-4]` = raw
+   pointer: the game's `operator delete` frees any pointer outside the heap
+   with CRT `free([p-4])` (`0x29CB98`), and the heap free/realloc hooks route
+   such pointers too. ~2,000-3,600 blocks per fight. Snapshots never touch them.
+2. A load keeps the manager (`[mgr, +0x120)`), the 16 channels and the
+   behaviour list globals live (copied before the restore, written back after).
+3. Every save advances an epoch; every sound start is stamped with it. A
+   load (F2, or a rollback going `back` saves) stops only sounds started
+   after the target save: in the restored timeline they have not happened,
+   and their per-play sound data does not exist there.
+4. Sounds playing at the target save that have finished since lost their
+   cleanup to the restore. After the load (threads running again) the mod
+   replays it on their sound data: both instance counters decremented, then
+   the reference released with the game's own logic.
+
+Failed attempts on the way:
+- Keeping every sound playing and writing live reference counts back after
+  the restore: heap corruption (`0x298CE1` -> ... -> heap free writing past
+  the arena end) and a worker calling freed memory. Objects that did not
+  exist at the save got written to.
+- Stopping nothing, keeping newer sounds and giving their references back
+  (vtable-checked): same crash. The per-play data is in the restored heap.
+- Behaviour list not kept live: crash in appUpdate at `0x2B2A40` walking
+  freed behaviours.
+- Without step 4, characters' voices faded out within one or two F12 fights
+  and stayed gone (voices wait for the instance counters).
+
+Result: 4 F12 fights in a row, voices 328 / 518 / 515 / 354 starts, no
+crash, 0 desyncs in 603 rollbacks. Under rollback, sounds started in the
+rewound frames restart (up to 7 frames in the test, ~1-3 in real netplay).
+Keeping them playing would need per-play `RSoundData` out of Main with a
+delayed free; the experimental path is `[savestate] audio_keep_newer=1`
+(crashes as is).
+
+Also: `[hotkeys] pad=1` - right stick click = save, left stick click = load
+on any XInput pad.
+
+### GPU state under rollback (2026-11-27)
+
+The F12 ring restores GL object lifetimes (journal, per save generation) and
+GL state (per ring slot), but not texture/buffer *contents*: the F1/F2
+backups (`texbackup.cpp`, `bufbackup.cpp`) handle one save, and ring support
+would mean reading back textures the game rewrites every frame (glyph
+caches). User check of F12 fights with HUD-heavy play (combos, supers,
+projectiles, damage display): **no visible glitches** - the HUD and text
+rebuild whenever a value differs from what was last drawn. Nothing more is
+needed for rollback.
+
+### F12 diagnostics switch
+
+`[rollback] diagnostics=0` (default) turns off the desync-hunt traces: caller
+stack walks per RNG call, `LEffect` and afterimage traces, clock and
+outside-latch input traces, and the pages-written-between-frames report.
+The RNG check, save/load timings and audio stats always run. With it off:
+save ~1.2-1.6 ms (max ~3-5), 7-frame rollback ~12-22 ms (re-simulating 7
+full v7+v8 frames is 8.6-14 ms), 0 desyncs in 142 rollbacks.
 
 Tools: `tools\threadsnap.ps1` suspends each thread of the running game for a
 moment and prints EIP + call chain (works while the game is frozen).

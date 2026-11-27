@@ -96,6 +96,7 @@ int g_numKeep = 0, g_capKeep = 0, g_numStrong = 0;
 // keeps the audio manager, its channels and sound-data reference counts live
 // (audio.cpp). Needs audio_private=1 (per-sound objects outside Main).
 bool g_audioLive = false;
+bool g_audioKeepNewer = false;  // [savestate] audio_keep_newer (experimental, crashes)
 int g_audioRangesKept = 0;
 
 // Live state of each lock candidate, captured at every load (sized at scan time:
@@ -765,7 +766,9 @@ void SaveStateConfigure(const wchar_t* iniPath) {
     g_suspendOnSave = GetPrivateProfileIntW(L"savestate", L"suspend_on_save", 0, iniPath) != 0;
     g_audioLive = GetPrivateProfileIntW(L"savestate", L"audio_live", 1, iniPath) != 0 &&
                   GetPrivateProfileIntW(L"savestate", L"audio_private", 1, iniPath) != 0;
-    Log("savestate: %s", g_audioLive ? "sounds keep playing through saves and loads (audio_live=1)"
+    g_audioKeepNewer = GetPrivateProfileIntW(L"savestate", L"audio_keep_newer", 0, iniPath) != 0;
+    Log("savestate: %s", g_audioLive ? "sounds keep playing through saves and loads (audio_live=1); a load stops "
+                                       "only sounds started after the loaded save"
                                      : "every save and load stops all sounds");
     Log("savestate: configured heaps = %s (+ .data), incremental saves %s other threads", ids,
         g_suspendOnSave ? "suspend" : "do not suspend");
@@ -853,7 +856,13 @@ bool SaveStateRingLoad(int back, RingTimes* times) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     if (!g_state.valid || !g_useSnap2 || BattleCurrent() != g_state.battle || back >= Snap2Saves()) return false;
-    tm.sounds = g_audioLive ? AudioRollbackLoad(back) : AudioStopAll();  // (live: sounds kept, not stopped)
+    // Live audio: stop the sounds started in the frames being rewound (their
+    // per-play RSoundData lives in the restored heap); re-simulation starts
+    // them again. Keeping them playing (AudioRollbackLoad, audio_keep_newer=1)
+    // crashed: the sound later released data the restore had freed.
+    tm.sounds = !g_audioLive        ? AudioStopAll()
+                : g_audioKeepNewer ? AudioRollbackLoad(back)
+                                   : AudioStopNewerThan(back);
     tm.audioMs = Since(t);
     if (!TaskGateClose(50)) return false;
     tm.gateMs = Since(t);
@@ -861,6 +870,7 @@ bool SaveStateRingLoad(int back, RingTimes* times) {
     CopyAll(false);
     g_loadBack = 0;
     TaskGateOpen();
+    if (g_audioLive) AudioAfterLoad();  // releases lost by the restore (threads running again)
     tm.copyMs = Since(t);
     tm.pages = Snap2LastStats().dirtyPages;
     GlJournalOnLoad(back, true);
@@ -1000,6 +1010,7 @@ bool SaveStateLoad() {
     }
     CopyAll(false);
     TaskGateOpen();
+    if (g_audioLive) AudioAfterLoad();  // releases lost by the restore (threads running again)
     GlJournalOnLoad();
     TexBackupOnLoad();
     BufBackupOnLoad();

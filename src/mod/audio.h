@@ -34,6 +34,9 @@ void AudioOnSave();
 // started after that save; earlier ones (music, long sounds) keep playing.
 // Returns how many were stopped.
 int AudioStopNewerThan(int back);
+// After a load's memory copy (threads running again): replays the sound-data
+// releases of sounds that ended between the loaded save and the load.
+int AudioAfterLoad();
 
 // Rollback (F12): a ring load keeps every sound; sounds newer than the target
 // save become pending (their data's reference is given back after the
