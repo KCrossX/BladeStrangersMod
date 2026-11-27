@@ -97,6 +97,48 @@ could also run after the battle update. For rollback this only needs to be
 consistent: input for frame N must always be latched before step N, and
 saved/restored with the state, including whatever 1f buffer holds it.
 
+## The game's own netplay (Phase 6 research, 2026-11-27)
+
+Static analysis only (no online match observed yet). Online play is
+**delay-based with stalls**, on Steam lobbies plus Steam P2P:
+
+- **Transport and matchmaking:** `RMatchmaker` (Steam lobbies: `LobbyCreated_t`,
+  `LobbyMatchList_t`, `LobbyEnter_t`, `GameLobbyJoinRequested_t` invites),
+  `RSessionManager` (`SteamP2PSession`, `P2PSessionRequest_t`,
+  `P2PSessionConnectFail_t`; threads `Receiver`, `PingSender`, `PingHandler`,
+  `RequestHandler`, `SessionHandler`). steam_api.dll is a delay-load import;
+  interfaces come from `SteamInternal_CreateInterface`.
+- **Netplay object:** built at `0x08F2A2` (ctor `0x195380`), pointer in
+  globals `0x5F091C` and `0x5F0920` (0 when not online).
+- **Per frame:** `GameApp::v7` (`0x091720`) checks `[0x5F091C]`. If set, it
+  calls the netplay tick `0x1979F0` **before** the mode update `0x091800`, so
+  in the same unit our rollback hooks.
+- **Stall:** when the tick returns false (remote input missing), v7 sets the
+  global update mask `0x61F78C` to `0xFF000002`, and the mode update runs with
+  every object frozen. Readers test `[obj+0x70] & mask`, e.g. `0x0CBDB0`. The
+  normal masks (pause, hit-stop) are `0x5F369C` and `0x5E234C`. The mask is
+  reset to 0 after the mode update.
+- **Input:** the tick calls `0x196CC0` (from `0x1982D7`), which loops over 4
+  slots. Slot i is an `RNetInput` at `net+0x1774+i*0x378`. The function:
+  - writes the slot's 0x34-byte state at `+0x318`;
+  - calls `RInput::update` (`0x2CA560`) on it. These are the unexplored latch
+    callers `0x1970BB`, `0x197154` and `0x197239`.
+
+  `+0x374` = 2 means two states are latched in one tick (a catch-up). The
+  local raw state lives at `net+0x2DC0`. Button bits are remapped by
+  `0x196C60` through the table at `0x49108C`.
+- **`RNetInput` (vtable `0x565F50`, size 0x378, ctor `0x2F7D10`):**
+  - v14 `0x2F7DF0` copies `+0x318` (0x34 bytes) into the poll result instead
+    of reading a pad;
+  - v10 `0x2F7DC0` clears it.
+
+**For the mod:** don't reuse this path. It stalls the whole game on late
+input, and its frame/ack bookkeeping (`net+0x2558`, `+0x2560`, `+0x5BF0`)
+would fight our rollback. Plan: run the offline versus mode (already
+deterministic and rollback-tested) and substitute the remote player's input
+at the latch. Steam lobbies and P2P are worth reusing *as a transport*
+(NAT traversal, relay, friend invites) through our own steam_api calls.
+
 ## Memory (F4 one-frame diff, training mode)
 
 - 1.83 GB writable committed, ~1360-1600 regions. Biggest: an 850 MB private
@@ -727,6 +769,88 @@ full v7+v8 frames is 8.6-14 ms), 0 desyncs in 142 rollbacks.
 
 Tools: `tools\threadsnap.ps1` suspends each thread of the running game for a
 moment and prints EIP + call chain (works while the game is frozen).
+
+## Phase 6: netplay findings (2026-11-27)
+
+### Input path (offline versus)
+
+- **Player → input object:** `app = [0x5F0860]`; `[app+0x9E0] != 0` means no
+  input (demo/CPU); `settings = [app+0x9E4]`; slot P1 = `[settings+0x994C]`,
+  P2 = `[settings+0xE7F4]`; object = `[[0x5F36D8] + 4 + slot*4]` (the
+  non-online branch of `0x195170`). With a pad and a keyboard: P1 slot 1, P2
+  slot 0.
+- **Device read:** the input thread (`0x2C26F0`) builds each new state with
+  `RDefaultInput::v12` (`0x300420`, `thiscall(this, out, prev)`, `ret 8`)
+  from the last queued state, or (queue empty) from the object's current
+  state `+0x1B4`. It pushes one state per poll if a slot is free
+  (`WaitForSingleObject(sem, 0)`), else drops it.
+- **Directions are button bits:** e.g. left `0x44000`, right `0x88000`, down
+  `0x110000`; the floats at `+0x0C..+0x1C` are analog directions.
+- **Queue readers:** `RInput::update` pops once per object per frame;
+  another reader polls every queue each frame and keeps popping until the
+  queue reports empty. A pop that always succeeds hangs the game.
+
+### Freezing a frame
+
+- The game's own netplay stall sets the object update mask `0x61F78C` to
+  `0xFF000002` around the mode update (objects test `[obj+0x70] & mask`, e.g.
+  `0x0CBDB0`); `GameApp::v7` resets it at its end (`0x0917DC`).
+- Not usable for one-sided freezes: the battle step and the rest of the
+  mode update still change fight state. Skipping v7 *and* v8 crashes the
+  renderer (it walks last frame's draw list of released objects). Working
+  freeze: no v7, and v8 replaced by the three render managers' update.
+- **Render managers:** `0x2CE1D0`, `thiscall(mgr)` with the frame time in
+  xmm1, plain `ret`; v8 calls it for `[0x5F8158]`, `[0x5F8154]`, `[0x5F8150]`
+  with `dt = arg * [app+0x684]`. It updates the scene root (vfunc `0x84`) and
+  rebuilds the draw list (vfunc `0x68`). Not fight-relevant (F12-verified),
+  so re-simulated frames skip it.
+- **v8 (`0x092400`) layout:** current mode vfunc `0x18`; a loop over up to
+  1024 object handles (tables `0x5F1538` / `0x5F2538`) calling each object's
+  late update (vfunc `0x38`, the expensive part); two sub-object arrays at
+  `app+0x7EC` / `app+0x930` (vfunc `0x14`); lists at `0x5E1940` and
+  `0x5E06DC`; the render managers.
+- The game keeps 60 updates per second on its own: when a present is late,
+  the next frame runs extra updates. Slowing a game down for time sync
+  therefore has to skip whole game frames.
+- **Fight end:** a battle step returning 1 makes `0x091A8E` tear the battle
+  mode down at once — never let that happen inside a re-simulation.
+
+### Background threads and loads
+
+- Loads that rewound a lock held by a worker thread made its
+  `LeaveCriticalSection` fail (`RtlpNotOwnerCriticalSection`, `0xC0000264`).
+  The mod hooks game.exe's `Enter`/`TryEnter`/`LeaveCriticalSection` imports
+  and keeps every lock held by another thread (now, or at the target save)
+  live across a load.
+
+### Random numbers that depend on drawing or real time
+
+Two processes stay identical only if the fight's generator (`0x5E2428`,
+`[0x5F36F0]`) is drawn the same way. These callers draw from it based on
+state that follows drawing or real time, and go to a private copy in netplay:
+
+| Caller | What | Why it differs between two games |
+|---|---|---|
+| `0x297B90` (from `0x298D21`) | sound variant pick (1 of up to 4) | only after `0x2F59C0` finds a free channel; channels free up in real time |
+| `0x22F30C`, esi = `LEffect` (`0x55BEF8`) | effect jitter | an effect lives until the renderer drops its last reference |
+| `0x22F30C`, any object | display draw (afterimage jitter, stage objects such as `LStgobj_aji` / `LStgobj_fugu`) | the afterimage trail (`char+0x90C` count, history at `+0x90F`/`+0x916`, `+0x971`/`+0x978`, shifted at `0x22FE48`) follows drawing |
+
+- **Second generator** `0x5E243C` (`[0x5F36EC]`): voice lines. `0x1B2560`
+  rolls a chance (arg = `char+0x2B48`, 1 or 2) and `0x1B2490` picks a line;
+  called from move code (`0x1C52A7` and 14 others) when a move starts.
+- **Range helper** `0x34F610` (`thiscall(rng, a, b)`, `ret 8`, 704 callers):
+  its draws show up as coming from `0x34F670`.
+- **Seeding:** the battle is built during loading, before its first update;
+  holding both generators at a fixed seed outside fights makes the two games
+  build it identically.
+- **Characters:** `LCharacter_cop_sol` (`0x557670`), `LCharacter_nic_cul`
+  (`0x559030`), base `LCharacter` (`0x556460`). Move id at `char+0x1C22`;
+  `0x1B70B0` sets move `0x167` (likely a hit reaction) and rolls a voice.
+- **Comparing memory across processes:** heap arenas and game.exe load at
+  different addresses, and objects sit at different offsets inside the
+  heaps (different allocation history), so raw memory can't be compared.
+  The trace rewrites pointers as region + offset and the offline diff
+  treats rewritten values as equal when their low 16 bits match.
 
 ## RNG
 

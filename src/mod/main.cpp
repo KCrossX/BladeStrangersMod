@@ -3,6 +3,10 @@
 #include "../proxy/proxy.h"
 #include "arena.h"
 #include "audio.h"
+#include "frameprof.h"
+#include "locktrack.h"
+#include "macro.h"
+#include "netplay.h"
 #include "overlay.h"
 #include "version.h"
 #include "battle.h"
@@ -114,6 +118,7 @@ void OnFrame() {
     // Only react to hotkeys while the game window has focus.
     DWORD fgPid = 0;
     if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
+    MacroOnFrame(fgPid == GetCurrentProcessId());  // its End key works in every copy
     if (fgPid == GetCurrentProcessId()) {
         // F1/F2/F11 are ignored while a test owns the savestate.
         bool busy = DeterminismActive() || RollbackActive();
@@ -138,6 +143,7 @@ void OnFrame() {
     // One rollback-graph sample per presented frame during fights (frames
     // re-simulated this frame; the F12 test for now, netplay later).
     if (BattleCurrent()) OverlayPushRollback(RollbackTakeFramesThisFrame());
+    if (NetplaySessionActive() && NetplayPingMs() >= 0) OverlayPushPing(NetplayPingMs());
     MemScanOnFrame();
     AllocProfOnFrame();
     GlJournalOnFrame();
@@ -146,6 +152,7 @@ void OnFrame() {
     StabilityOnFrame();
     DeterminismOnFrame();
     RollbackOnFrame();
+    NetplayOnFrame();
     if (g_frame == 300) {
         LogStackScan("frame 300 in SwapBuffers");
         SaveStateLogHeaps();
@@ -156,17 +163,55 @@ void OnFrame() {
 
 bool g_unsupported = false;  // game.exe is not the build rva.h was made for
 
+}  // namespace (reopened below)
+double g_frameProf[kProfSlots];
+LARGE_INTEGER g_frameProfFreq;
+namespace {
+
+// Netplay fights: frames that took over 25 ms (present to present), with
+// where the time went. "other" is everything unmeasured: the game's own
+// rendering and the rest of its main loop.
+LONGLONG g_lastSwapEnd = 0;
+int g_slowLogs = 0;
+void ReportFrame() {
+    LONGLONG now = FrameProfNow();
+    double interval = g_lastSwapEnd ? 1000.0 * double(now - g_lastSwapEnd) / double(g_frameProfFreq.QuadPart) : 0;
+    if (interval > 0 && BattleCurrent()) {  // overlay FPS graph: one sample per presented frame
+        double fps = 1000.0 / interval;
+        OverlayPushFps((float)(fps > 120 ? 120 : fps));
+    }
+    if (g_lastSwapEnd && NetplaySessionActive() && g_slowLogs < 120) {
+        if (interval > 25.0) {
+            ++g_slowLogs;
+            double known = 0;
+            for (double v : g_frameProf) known += v;
+            Log("slow frame: %.1f ms | mode update (netplay) %.1f, object update %.1f, mod per-frame %.1f, pacing "
+                "wait %.1f, SwapBuffers %.1f, other %.1f",
+                interval, g_frameProf[kProfModeUpdate], g_frameProf[kProfObjUpdate], g_frameProf[kProfOnFrame],
+                g_frameProf[kProfPacing], g_frameProf[kProfSwap], interval - known);
+        }
+    }
+    if (!NetplaySessionActive()) g_slowLogs = 0;
+    for (double& v : g_frameProf) v = 0;
+    g_lastSwapEnd = now;
+}
+
 BOOL WINAPI Hook_SwapBuffers(HDC dc) {
     if (g_unsupported) {  // only the warning
         OverlayDraw(dc);
         return g_realSwapBuffers(dc);
     }
+    LONGLONG t0 = FrameProfNow();
     OnFrame();
     PacingOnFrame();
     OverlayDraw(dc);
+    FrameProfAdd(kProfOnFrame, t0);
     LatencyBeforeSwap();
+    LONGLONG t1 = FrameProfNow();
     BOOL r = g_realSwapBuffers(dc);
+    FrameProfAdd(kProfSwap, t1);
     LatencyAfterSwap();
+    ReportFrame();
     return r;
 }
 
@@ -187,6 +232,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
 
     LogInit(console);
     QueryPerformanceFrequency(&g_freq);
+    QueryPerformanceFrequency(&g_frameProfFreq);
     QueryPerformanceCounter(&g_lastStat);
 
     g_game = GetModuleHandleW(nullptr);
@@ -218,6 +264,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     Log("game build check: PE timestamp %lu - supported", stamp);
 
     CrashLogInstall();
+    LockTrackInstall();
     GlJournalInstall();
     TaskGateInstall();
     TexBackupInstall();
@@ -229,6 +276,8 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     DeterminismInstall(ini);
     BattleInstall();  // before probes, so a probe on the same RVA is skipped by MinHook
     RollbackInstall(ini);
+    NetplayInstall(ini);
+    MacroInstall(ini);
     AudioProbeInstall();
     ProbesInstallFromIni(ini);
 

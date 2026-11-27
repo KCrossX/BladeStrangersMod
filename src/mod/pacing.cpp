@@ -4,6 +4,7 @@
 #include <intrin.h>
 #include <stdint.h>
 
+#include "frameprof.h"
 #include "hooks.h"
 #include "log.h"
 #include "rva.h"
@@ -77,11 +78,20 @@ int* PacerMode() {
 
 // Waits until the next 1/60 s deadline: coarse Sleep(1) until ~2 ms before,
 // then spin. The schedule advances by exactly one period per frame, so there
-// is no drift; if we fall more than a frame behind it re-anchors to now.
+// is no drift. A late frame doesn't wait at all (the next ones catch up); only
+// more than a whole frame behind re-anchors the schedule to now.
+// (Bug fixed 2026-11-27: lateness was measured from the *previous* deadline,
+// so any frame whose work took over 16.7 ms re-anchored and then waited a
+// full extra period - 20 ms of work became a 37 ms frame. Netplay rollback
+// frames hit this constantly: 44-53 fps.)
 void PreciseWait() {
     LONGLONG now = Now();
-    if (g_next == 0 || now - g_next > g_period) g_next = now;  // first frame or fell behind
+    if (g_next == 0) g_next = now;
     g_next += g_period;
+    if (now >= g_next) {
+        if (now - g_next > g_period) g_next = now;  // more than a frame behind: stop catching up
+        return;
+    }
     LONGLONG coarse = g_freq.QuadPart / 500;  // 2 ms
     while (g_next - Now() > coarse) Sleep(1);
     while (Now() < g_next) YieldProcessor();
@@ -90,7 +100,9 @@ void PreciseWait() {
 void __fastcall Hook_Sleep(int ms, int edx) {
     void* ret = _ReturnAddress();
     if (g_applied == 1 && (ret == GameRva(rva::kFramePacingSleepRet) || ret == GameRva(rva::kFramePacingSleepRet2))) {
+        LONGLONG t = FrameProfNow();
         PreciseWait();
+        FrameProfAdd(kProfPacing, t);
         return;
     }
     g_sleep(ms, edx);
@@ -228,6 +240,27 @@ void PacingOnFrame() {
 
 void PacingCycle() {
     g_mode = (g_applied + 1) % 3;
+}
+
+// g_next is the deadline the last present waited for; the coming present's
+// deadline is one period later.
+void PacingDelayNextFrame(double ms) {
+    if (ms <= 0) return;
+    LONGLONG ticks = (LONGLONG)(ms * (double)g_freq.QuadPart / 1000.0);
+    if (g_applied == 1 && g_next != 0) {
+        g_next += ticks;  // the next present waits this much longer
+    } else {
+        Sleep((DWORD)(ms + 0.5));  // other pacing modes: just wait here
+    }
+}
+
+bool PacingFrameBehind() {
+    if (g_applied != 1 || g_next == 0) return false;
+    return Now() >= g_next + g_period;
+}
+
+void PacingConsumeFrame() {
+    if (g_applied == 1 && g_next != 0) g_next += g_period;
 }
 
 }  // namespace mod

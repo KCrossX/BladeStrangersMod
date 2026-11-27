@@ -20,6 +20,10 @@ struct RingTimes {
 };
 bool SaveStateRingSave(int ring, RingTimes* times);
 bool SaveStateRingLoad(int back, RingTimes* times);
+// How long ring saves/loads wait for running engine tasks (default 50 ms).
+void SaveStateSetGateTimeout(unsigned ms);
+// Locks held by other threads (now, or in the loaded save) kept live by the last load.
+int SaveStateTrackedLocksKept();
 // Logs (and resets) the average per-phase cost of ring saves since the last call.
 void SaveStateLogCopyBreakdown();
 

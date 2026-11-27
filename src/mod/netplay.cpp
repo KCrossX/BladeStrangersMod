@@ -1,0 +1,1034 @@
+#include "netplay.h"
+
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "determinism.h"
+#include "hooks.h"
+#include "log.h"
+#include "pacing.h"
+#include "rollback.h"
+#include "savestate.h"
+
+namespace mod {
+namespace {
+
+// ---- game data -------------------------------------------------------------------------------
+// Player -> RInput, offline (the lookup at 0x195170, its non-online branch):
+//   app = [0x5F0860]; [app+0x9E0] != 0 -> no input (demo/CPU);
+//   settings = [app+0x9E4]; slot P1 = [settings+0x994C], P2 = [settings+0xE7F4];
+//   RInput = [[0x5F36D8] + 4 + slot*4].
+constexpr uint32_t kAppGlobal = 0x5F0860;
+constexpr uint32_t kInputMgrGlobal = 0x5F36D8;
+constexpr unsigned kQueueOffset = 0x1E8;  // RInput's device event queue (RInput::update pops it)
+constexpr int kStateBytes = 0x34;
+
+// ---- settings --------------------------------------------------------------------------------
+int g_mode = 0;          // 0 off, 1 simulated opponent, 2 UDP (two game copies / direct IP)
+int g_side = 1;          // [netplay] side: the player this copy controls (1 = P1, 2 = P2)
+int g_localSource = 0;   // [netplay] local_input: 0 this PC's controller, 1 echo the remote player's input
+int g_localPort = 7000;  // [netplay] port
+char g_remoteHost[64] = "127.0.0.1";
+int g_remotePort = 7001;  // [netplay] remote = host:port
+unsigned g_fightId = 0;   // fights started in netplay; packets of other fights are dropped (UDP)
+int g_delay = 2;         // input delay (frames)
+int g_latencyMs = 60;    // simulated one-way latency
+int g_jitterMs = 10;     // + random 0..jitter per packet
+int g_lossPct = 2;       // packets dropped (%)
+int g_remoteSource = 0;  // simulated opponent's input: 0 echo of P1, 1 P2's controller
+int g_echoFrames = 30;   // echo: P2 repeats P1's input from this many frames ago
+bool g_padCheck = true;  // [netplay] pad_check: log XInput vs received input
+constexpr int kMaxAhead = 7;   // unconfirmed remote frames we may simulate (ring of 8 saves)
+constexpr int kRingIn = 256;   // per-frame input history
+constexpr int kMaxSend = 20;   // frames per input packet (redundancy against loss)
+
+// One frame of one player's input: the whole 0x34-byte state RInput::update
+// pops. Button bits at +0; the d-pad and sticks are floats (+0x0C, +0x10,
+// +0x18, +0x1C are the four directions, filled from the pad at 0x3005D6..).
+struct In {
+    uint8_t s[kStateBytes];
+};
+bool Same(const In& a, const In& b) { return memcmp(a.s, b.s, kStateBytes) == 0; }
+
+// Both machines must feed identical states, and stick noise must not count as
+// a new input: the floats at +0x08..+0x1C are snapped to steps of 1/32, with
+// |v| < 0.1 as 0.
+In Canonical(const uint8_t* raw) {
+    In in;
+    memcpy(in.s, raw, kStateBytes);
+    for (int o = 0x08; o <= 0x1C; o += 4) {
+        float v;
+        memcpy(&v, in.s + o, 4);
+        if (!(v == v) || (v > -0.1f && v < 0.1f)) {
+            v = 0;
+        } else {
+            if (v > 1.f) v = 1.f;
+            if (v < -1.f) v = -1.f;
+            v = (float)(int)(v * 32.f + (v > 0 ? 0.5f : -0.5f)) / 32.f;
+        }
+        memcpy(in.s + o, &v, 4);
+    }
+    return in;
+}
+
+uint32_t g_rng = 0x9E3779B9;
+uint32_t Rand() {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return g_rng;
+}
+
+LARGE_INTEGER g_freq;
+double NowMs() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return 1000.0 * double(t.QuadPart) / double(g_freq.QuadPart);
+}
+
+// ---- simulated link --------------------------------------------------------------------------
+// Two directions (0: us -> peer, 1: peer -> us). Each packet is delivered
+// after latency + random jitter (so packets can arrive out of order), or lost.
+constexpr int kLinkSlots = 512;
+constexpr int kMaxPacket = 16 + kMaxSend * (1 + kStateBytes);
+struct LinkPacket {
+    bool used;
+    double at;
+    int len;
+    uint8_t data[kMaxPacket];
+};
+LinkPacket g_link[2][kLinkSlots];
+unsigned g_sent = 0, g_lost = 0;
+
+void LinkSend(int dir, const uint8_t* data, int len) {
+    ++g_sent;
+    if ((int)(Rand() % 100) < g_lossPct) {
+        ++g_lost;
+        return;
+    }
+    for (LinkPacket& p : g_link[dir]) {
+        if (p.used) continue;
+        p.used = true;
+        p.at = NowMs() + g_latencyMs + (g_jitterMs > 0 ? (double)(Rand() % (unsigned)(g_jitterMs * 100)) / 100.0 : 0);
+        p.len = len;
+        memcpy(p.data, data, len);
+        return;
+    }
+    ++g_lost;  // link full
+}
+
+// Earliest packet that is due, or 0.
+int LinkRecv(int dir, uint8_t* out) {
+    double now = NowMs();
+    LinkPacket* best = nullptr;
+    for (LinkPacket& p : g_link[dir]) {
+        if (p.used && p.at <= now && (!best || p.at < best->at)) best = &p;
+    }
+    if (!best) return 0;
+    best->used = false;
+    memcpy(out, best->data, best->len);
+    return best->len;
+}
+
+// ---- UDP link (mode 2) ---------------------------------------------------------------------
+// One nonblocking socket bound at startup. Each datagram starts with the fight
+// id, so packets left over from another fight are ignored.
+SOCKET g_sock = INVALID_SOCKET;
+sockaddr_in g_remoteAddr = {};
+unsigned g_udpDropped = 0;
+
+bool UdpOpen() {
+    WSADATA wd;
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+    g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_sock == INVALID_SOCKET) return false;
+    sockaddr_in local = {};
+    local.sin_family = AF_INET;
+    local.sin_port = htons((u_short)g_localPort);
+    // Other side on this PC: listen on loopback only (no firewall prompt).
+    bool loopback = strncmp(g_remoteHost, "127.", 4) == 0;
+    local.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
+    if (bind(g_sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        Log("netplay: UDP bind to port %d failed (error %d)", g_localPort, WSAGetLastError());
+        closesocket(g_sock);
+        g_sock = INVALID_SOCKET;
+        return false;
+    }
+    u_long nb = 1;
+    ioctlsocket(g_sock, FIONBIO, &nb);
+    g_remoteAddr.sin_family = AF_INET;
+    g_remoteAddr.sin_port = htons((u_short)g_remotePort);
+    if (inet_pton(AF_INET, g_remoteHost, &g_remoteAddr.sin_addr) != 1) {
+        Log("netplay: bad remote address '%s'", g_remoteHost);
+        return false;
+    }
+    return true;
+}
+
+// Transport for the netplay packets: the fake link (mode 1) or UDP (mode 2).
+void Send(const uint8_t* data, int len) {
+    if (g_mode == 1) {
+        LinkSend(0, data, len);
+        return;
+    }
+    if (g_sock == INVALID_SOCKET) return;
+    uint8_t buf[2048];
+    buf[0] = (uint8_t)g_fightId;
+    memcpy(buf + 1, data, len);
+    ++g_sent;
+    sendto(g_sock, reinterpret_cast<const char*>(buf), len + 1, 0, reinterpret_cast<sockaddr*>(&g_remoteAddr),
+           sizeof(g_remoteAddr));
+}
+
+int Recv(uint8_t* out) {
+    if (g_mode == 1) return LinkRecv(1, out);
+    if (g_sock == INVALID_SOCKET) return 0;
+    uint8_t buf[2048];
+    for (;;) {
+        int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+        if (n <= 1) return 0;  // nothing waiting (or an error such as "port unreachable")
+        if (buf[0] != (uint8_t)g_fightId) {
+            ++g_udpDropped;
+            continue;
+        }
+        memcpy(out, buf + 1, n - 1);
+        return n - 1;
+    }
+}
+
+// ---- packets ---------------------------------------------------------------------------------
+// 1 input: u8 type, i32 first frame, u8 count, i32 ack (sender's highest
+//          contiguous frame received from the other side), then per frame
+//          u8 tag (0 = same as the previous frame in this packet, 1 = state
+//          follows) + 0x34 bytes. The first frame is always sent in full.
+// 2 ping, 3 pong: u8 type, f64 send time
+// 5 checksum: u8 type, i32 frame, u32 value (see NetplayNoteChecksum)
+// 6 time sync: u8 type, i32 frame advantage x100 (see NetplayShouldWait)
+enum : uint8_t { kPktInput = 1, kPktPing = 2, kPktPong = 3, kPktChecksum = 5, kPktTimeSync = 6 };
+
+int WriteInputs(uint8_t* p, const In* ring, int from, int top, int ack) {
+    if (from < 0) from = 0;
+    int n = top - from + 1;
+    if (n > kMaxSend) n = kMaxSend;  // oldest unacked first: they unblock the other side
+    if (n < 0) n = 0;
+    p[0] = kPktInput;
+    memcpy(p + 1, &from, 4);
+    p[5] = (uint8_t)n;
+    memcpy(p + 6, &ack, 4);
+    int len = 10;
+    for (int i = 0; i < n; ++i) {
+        const In& in = ring[(from + i) % kRingIn];
+        if (i > 0 && Same(in, ring[(from + i - 1) % kRingIn])) {
+            p[len++] = 0;
+        } else {
+            p[len++] = 1;
+            memcpy(p + len, in.s, kStateBytes);
+            len += kStateBytes;
+        }
+    }
+    return len;
+}
+
+// Appends the contiguous part of an input packet to `ring` (top = highest
+// contiguous frame held). Returns the first newly added frame, or -1.
+int ReadInputs(const uint8_t* p, int len, In* ring, int* top, int* ackOut) {
+    if (len < 10) return -1;
+    int from, ack;
+    memcpy(&from, p + 1, 4);
+    int n = p[5];
+    memcpy(&ack, p + 6, 4);
+    if (ack > *ackOut) *ackOut = ack;
+    if (from > *top + 1) return -1;  // gap: wait for a resend
+    int first = -1, pos = 10;
+    In cur = {};
+    for (int i = 0; i < n; ++i) {
+        if (pos >= len) return first;
+        uint8_t tag = p[pos++];
+        if (tag == 1) {
+            if (pos + kStateBytes > len) return first;
+            memcpy(cur.s, p + pos, kStateBytes);
+            pos += kStateBytes;
+        } else if (i == 0) {
+            return -1;  // malformed
+        }
+        int f = from + i;
+        if (f <= *top) continue;
+        ring[f % kRingIn] = cur;
+        *top = f;
+        if (first < 0) first = f;
+    }
+    return first;
+}
+
+// ---- session ---------------------------------------------------------------------------------
+bool g_session = false;
+void* g_localIn = nullptr;
+void* g_remoteIn = nullptr;
+void* g_localQ = nullptr;
+void* g_remoteQ = nullptr;
+
+In g_local[kRingIn];   // our inputs by frame
+int g_localTop = -1;
+In g_remote[kRingIn];  // confirmed remote inputs
+int g_remoteTop = -1;  // highest contiguous confirmed remote frame
+In g_used[kRingIn];    // remote input the latest latch of each frame used
+int g_usedTop = -1;
+int g_peerAck = -1;    // highest frame of ours the other side confirmed
+In g_localState;       // local device state (last event, canonical)
+In g_p2State;          // P2's controller on this machine (simulated opponent, source 1)
+int g_latch = -1;
+int g_loggedStates = 0;
+float g_ping = -1;
+
+// Desync detection: per-frame checksums of the simulation (the fight random
+// numbers drawn in the step: count and running hash). A frame's value is
+// final once its remote input is confirmed and it is past rollback reach;
+// then both sides send it and compare.
+constexpr int kCk = 128;
+constexpr int kCkEvery = 1;   // checksum every frame (desync hunting: first diverging frame exactly)
+constexpr int kCkLag = 12;    // ...sent this many frames after it ran
+struct Ck {
+    int frame;
+    uint32_t mine, theirs;
+    bool haveMine, mineFinal, haveTheirs, compared;
+    uint32_t inMine, inTheirs;  // hash of the inputs both players were fed on this frame (P1 then P2)
+    uint32_t chMine, chTheirs;  // fingerprint of both character objects (pointer-normalized)
+};
+// Inputs the latest latch of each frame fed each player (desync hunting).
+uint8_t g_fedP1[kCk][kStateBytes], g_fedP2[kCk][kStateBytes];
+int g_fedFrame[kCk];
+
+uint32_t FedHash(int f) {
+    if (g_fedFrame[f % kCk] != f) return 0;
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < kStateBytes; ++i) h = (h ^ g_fedP1[f % kCk][i]) * 16777619u;
+    for (int i = 0; i < kStateBytes; ++i) h = (h ^ g_fedP2[f % kCk][i]) * 16777619u;
+    return h;
+}
+Ck g_ck[kCk];
+unsigned g_ckMatched = 0, g_ckDesyncs = 0;
+
+// Time sync (GGPO-style): each side estimates how many frames it runs ahead of
+// the other and tells the other side. The one further ahead freezes single
+// frames (at most one per kSyncEvery) until both are level, so rollbacks are
+// shared instead of one side doing all of them and stalling.
+constexpr unsigned kSyncEvery = 10;
+float g_remoteAdv = 0;
+bool g_haveRemoteAdv = false;
+unsigned g_lastSyncWait = 0, g_syncWaits = 0, g_totalSyncWaits = 0;
+float g_lastLocalAdv = 0;
+bool g_stretching = false;  // time sync is slowing this side down (no catch-up frames meanwhile)
+
+float LocalAdvantage(unsigned n) {
+    // The other side sends its input for frame F + delay while at frame F, so
+    // it has reached about (g_remoteTop - delay), plus half the ping since then.
+    float half = g_ping > 0 ? g_ping / 2.f / 16.667f : 0.f;
+    return (float)n - (float)(g_remoteTop - g_delay) - half;
+}
+int g_firstDesync = -1;
+
+Ck& CkFor(int f) {
+    Ck& c = g_ck[f % kCk];
+    if (c.frame != f) c = {f, 0, 0, false, false, false, false};
+    return c;
+}
+
+void CkCompare(Ck& c) {
+    if (c.compared || !c.mineFinal || !c.haveTheirs) return;
+    c.compared = true;
+    if (c.inTheirs && c.inMine != c.inTheirs) {
+        static unsigned s_inLogs = 0;
+        if (s_inLogs++ < 8) {
+            uint32_t p1, p2;
+            memcpy(&p1, g_fedP1[c.frame % kCk], 4);
+            memcpy(&p2, g_fedP2[c.frame % kCk], 4);
+            Log("netplay: INPUTS DIFFER at frame %d - the two games fed different inputs (here P1 %08X, P2 %08X; "
+                "hash here %08X, other side %08X)",
+                c.frame, p1, p2, c.inMine, c.inTheirs);
+        }
+    }
+    if (c.chMine && c.chTheirs && c.chMine != c.chTheirs) {
+        static unsigned s_chFight = 0;
+        if (s_chFight != g_fightId) {  // first per fight: the characters' memory to files, for a byte diff
+            s_chFight = g_fightId;
+            Log("netplay: CHARACTERS DIFFER first at frame %d (fingerprint here %08X, other side %08X)", c.frame,
+                c.chMine, c.chTheirs);
+            RollbackWriteCharDump((unsigned)c.frame);
+            if (c.frame > 0) RollbackWriteCharDump((unsigned)c.frame - 1);
+        }
+    }
+    static int s_lastFrame = -10, s_run = 0;
+    static unsigned s_runFight = 0;
+    static bool s_runDumped = false;
+    if (s_runFight != g_fightId) {
+        s_runFight = g_fightId;
+        s_runDumped = false;
+        s_run = 0;
+    }
+    bool next = c.frame == s_lastFrame + 1;
+    s_lastFrame = c.frame;
+    if (c.mine == c.theirs) {
+        ++g_ckMatched;
+        s_run = 0;
+        return;
+    }
+    s_run = next ? s_run + 1 : 1;
+    if (s_run == 5 && !s_runDumped && g_firstDesync >= 0) {
+        // A lasting divergence (not a short blip): its first frames, in detail.
+        s_runDumped = true;
+        Log("netplay: LASTING DESYNC from frame %d - random draws around its start:", c.frame - 4);
+        RollbackDumpFrames((unsigned)(c.frame > 7 ? c.frame - 7 : 0), (unsigned)(c.frame - 3));
+    }
+    ++g_ckDesyncs;
+    if (g_firstDesync < 0) {
+        g_firstDesync = c.frame;
+        Log("netplay: FIRST DESYNC at frame %d - random draws of the frames up to it (compare with the other game's log):",
+            c.frame);
+        RollbackDumpFrames((unsigned)(c.frame > 3 ? c.frame - 3 : 0), (unsigned)c.frame);
+        RollbackDumpEvents();  // rollbacks, freezes, catch-ups, saves around it
+        // The characters' memory of the frames before it, for an offline diff.
+        for (int f = c.frame - 50; f <= c.frame; ++f)
+            if (f >= 0) RollbackWriteCharDump((unsigned)f);
+    }
+    if (g_ckDesyncs <= 10)
+        Log("netplay: DESYNC at frame %d - checksum here %08X, other side %08X", c.frame, c.mine, c.theirs);
+}
+
+// The simulated opponent: a peer with its own frame counter and the same
+// rules (input delay, prediction window), talking to us over the fake link.
+int p_frame = 0;
+In p_local[kRingIn];
+int p_localTop = -1;
+In p_remote[kRingIn];  // our inputs as the peer has received them
+int p_remoteTop = -1;
+int p_ackFromUs = -1;
+
+// stats (since the last log line)
+unsigned g_liveFrames = 0, g_rollbacks = 0, g_resimFrames = 0, g_maxDepth = 0, g_stalls = 0;
+double g_rollbackMs = 0, g_rollbackMaxMs = 0;
+unsigned g_saves = 0, g_workFrames = 0, g_workOverBudget = 0, g_catchUps = 0;
+double g_saveMs = 0, g_workMs = 0, g_workMaxMs = 0;
+unsigned g_totalRollbacks = 0, g_totalStalls = 0, g_totalFrames = 0;
+
+void ResolvePlayers(void** p1, void** p2, int* s1, int* s2) {
+    *p1 = *p2 = nullptr;
+    *s1 = *s2 = -1;
+    __try {
+        uintptr_t app = *static_cast<uintptr_t*>(GameRva(kAppGlobal));
+        uintptr_t mgr = *static_cast<uintptr_t*>(GameRva(kInputMgrGlobal));
+        if (!app || !mgr || *reinterpret_cast<int*>(app + 0x9E0) != 0) return;
+        uintptr_t set = *reinterpret_cast<uintptr_t*>(app + 0x9E4);
+        if (!set) return;
+        *s1 = *reinterpret_cast<int*>(set + 0x994C);
+        *s2 = *reinterpret_cast<int*>(set + 0xE7F4);
+        if (*s1 >= 0 && *s1 < 8) *p1 = *reinterpret_cast<void**>(mgr + 4 + *s1 * 4);
+        if (*s2 >= 0 && *s2 < 8) *p2 = *reinterpret_cast<void**>(mgr + 4 + *s2 * 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *p1 = *p2 = nullptr;
+    }
+}
+
+void* QueueOf(void* in) { return in ? static_cast<uint8_t*>(in) + kQueueOffset : nullptr; }
+
+// ---- device read ------------------------------------------------------------------------------
+// The input thread (0x2C26F0) builds each new device state with
+// RDefaultInput::v12 (0x300420, thiscall(this, out, prev), ret 8) from the
+// previous one: the last queued state, or - queue empty - the RInput's
+// current state at +0x1B4. In a netplay fight +0x1B4 holds the delayed,
+// injected input, so the device read started from the wrong state: presses
+// went missing and releases were lost (a held crouch). For the two players'
+// objects, v12 now starts from the last state really read from the device.
+constexpr uint32_t kPadRead = 0x300420;
+constexpr unsigned kCurStateOffset = 0x1B4;
+using PadReadFn = void(__fastcall*)(void* self, void* edx, void* out, void* prev);
+PadReadFn g_padRead = nullptr;
+SRWLOCK g_trueLock = SRWLOCK_INIT;
+uint8_t g_trueLocal[kStateBytes], g_trueRemote[kStateBytes];  // last real device state per player
+unsigned g_prevSubstituted = 0;
+unsigned g_multiPops = 0, g_taps = 0;  // frames with more than one queued event; taps kept
+unsigned g_blockedPops = 0;            // reads of the players' queues from outside the latch
+
+void __fastcall Hook_PadRead(void* self, void* edx, void* out, void* prev) {
+    if (g_session && prev == static_cast<uint8_t*>(self) + kCurStateOffset &&
+        (self == g_localIn || self == g_remoteIn)) {
+        uint8_t copy[kStateBytes];
+        AcquireSRWLockShared(&g_trueLock);
+        memcpy(copy, self == g_localIn ? g_trueLocal : g_trueRemote, kStateBytes);
+        ReleaseSRWLockShared(&g_trueLock);
+        ++g_prevSubstituted;
+        g_padRead(self, edx, out, copy);
+        return;
+    }
+    g_padRead(self, edx, out, prev);
+}
+
+
+In Predict(int f) {
+    if (f <= g_remoteTop) return g_remote[f % kRingIn];
+    if (g_remoteTop >= 0) return g_remote[g_remoteTop % kRingIn];
+    return In{};
+}
+
+void PeerSend() {
+    uint8_t pkt[kMaxPacket];
+    int len = WriteInputs(pkt, p_local, p_ackFromUs + 1, p_localTop, p_remoteTop);
+    LinkSend(1, pkt, len);
+}
+
+// One presented frame of the simulated opponent.
+void PeerStep() {
+    uint8_t pkt[kMaxPacket];
+    int len;
+    while ((len = LinkRecv(0, pkt)) > 0) {
+        if (pkt[0] == kPktInput) {
+            ReadInputs(pkt, len, p_remote, &p_remoteTop, &p_ackFromUs);
+        } else if (pkt[0] == kPktPing) {
+            pkt[0] = kPktPong;
+            LinkSend(1, pkt, len);
+        }
+    }
+    // The peer advances when its own prediction window allows (it stalls too).
+    if (p_frame > p_remoteTop + kMaxAhead) {
+        PeerSend();  // resend while waiting
+        return;
+    }
+    int f = p_frame + g_delay;
+    In in = {};
+    if (g_remoteSource == 1) {
+        in = g_p2State;
+    } else {
+        int src = f - g_echoFrames;
+        if (src >= 0 && src <= g_localTop) in = g_local[src % kRingIn];
+    }
+    p_local[f % kRingIn] = in;
+    p_localTop = f;
+    ++p_frame;
+    PeerSend();
+}
+
+void LogStats(const char* when) {
+    if (!g_liveFrames && !g_rollbacks) return;
+    Log("netplay %s: %u frames, %u rollbacks (%u frames re-simulated, deepest %u, avg %.2f ms, max %.2f ms), %u "
+        "stalls | ping %.0f ms | packets sent %u, lost %u | remote confirmed to %d, local %d | device reads from the "
+        "true state %u | frames with queued backlog %u, taps kept %u | outside reads blocked %u",
+        when, g_liveFrames, g_rollbacks, g_resimFrames, g_maxDepth, g_rollbacks ? g_rollbackMs / g_rollbacks : 0.0,
+        g_rollbackMaxMs, g_stalls, g_ping, g_sent, g_lost, g_remoteTop, g_localTop, g_prevSubstituted, g_multiPops, g_taps, g_blockedPops);
+    Log("netplay %s: saves on %u of %u frames (avg %.2f ms) | netplay work per frame avg %.2f ms, max %.2f ms, %u "
+        "frames over 16.7 ms | catch-up frames (run without their own present) %u",
+        when, g_saves, g_liveFrames, g_saves ? g_saveMs / g_saves : 0.0, g_workFrames ? g_workMs / g_workFrames : 0.0,
+        g_workMaxMs, g_workOverBudget, g_catchUps);
+    if (g_mode == 2)
+        Log("netplay %s: time sync - frames ahead here %.1f, other side %.1f; %u frames frozen to let it catch up | "
+            "checksums matched %u, desyncs %u",
+            when, g_lastLocalAdv, g_remoteAdv, g_syncWaits, g_ckMatched, g_ckDesyncs);
+    g_syncWaits = 0;
+    g_saves = g_workFrames = g_workOverBudget = g_catchUps = 0;
+    RollbackLogResimProfile();
+    SaveStateLogCopyBreakdown();  // where save and load time goes (per region, per phase)
+    g_saveMs = g_workMs = g_workMaxMs = 0;
+    g_prevSubstituted = g_multiPops = g_taps = g_blockedPops = 0;
+    g_liveFrames = g_rollbacks = g_resimFrames = g_maxDepth = g_stalls = 0;
+    g_rollbackMs = g_rollbackMaxMs = 0;
+    g_sent = g_lost = 0;
+}
+
+}  // namespace
+
+void NetplayInstall(const wchar_t* ini) {
+    QueryPerformanceFrequency(&g_freq);
+    g_mode = GetPrivateProfileIntW(L"netplay", L"mode", 0, ini);
+    g_delay = GetPrivateProfileIntW(L"netplay", L"delay", 2, ini);
+    if (g_delay < 0) g_delay = 0;
+    if (g_delay > 8) g_delay = 8;
+    g_latencyMs = GetPrivateProfileIntW(L"netplay", L"sim_latency_ms", 60, ini);
+    g_jitterMs = GetPrivateProfileIntW(L"netplay", L"sim_jitter_ms", 10, ini);
+    g_lossPct = GetPrivateProfileIntW(L"netplay", L"sim_loss_percent", 2, ini);
+    g_remoteSource = GetPrivateProfileIntW(L"netplay", L"sim_opponent", 0, ini);
+    g_echoFrames = GetPrivateProfileIntW(L"netplay", L"sim_echo_frames", 30, ini);
+    g_padCheck = GetPrivateProfileIntW(L"netplay", L"pad_check", 1, ini) != 0;
+    g_side = GetPrivateProfileIntW(L"netplay", L"side", 1, ini) == 2 ? 2 : 1;
+    g_localSource = GetPrivateProfileIntW(L"netplay", L"local_input", 0, ini);
+    g_localPort = GetPrivateProfileIntW(L"netplay", L"port", 7000, ini);
+    {
+        wchar_t w[96];
+        GetPrivateProfileStringW(L"netplay", L"remote", L"127.0.0.1:7001", w, 96, ini);
+        char a[96];
+        WideCharToMultiByte(CP_ACP, 0, w, -1, a, sizeof(a), nullptr, nullptr);
+        char* colon = strrchr(a, ':');
+        if (colon) {
+            *colon = 0;
+            g_remotePort = atoi(colon + 1);
+        }
+        lstrcpynA(g_remoteHost, a, sizeof(g_remoteHost));
+    }
+    if (g_mode != 0) HookGame(kPadRead, &Hook_PadRead, &g_padRead, "RDefaultInput::v12 (device read)");
+    if (g_mode == 1)
+        Log("netplay: simulated opponent - delay %d f, one-way latency %d ms + jitter up to %d ms, %d%% loss; P2 %s",
+            g_delay, g_latencyMs, g_jitterMs, g_lossPct,
+            g_remoteSource == 1 ? "plays from its own controller" : "echoes P1's input");
+    if (g_mode == 2) {
+        bool ok = UdpOpen();
+        Log("netplay: UDP %s - this copy plays P%d (%s), port %d, other side %s:%d, delay %d f", ok ? "ready" : "FAILED",
+            g_side, g_localSource == 1 ? "echoing the other player's input" : "from this PC's controller", g_localPort,
+            g_remoteHost, g_remotePort, g_delay);
+    }
+}
+
+// Both games must start a fight from the same random state: the fight's two
+// generators (global RRandomXor32 objects in .data, xorshift128 state at
+// +4..+0x10) are set to fixed values when a new battle mode first updates.
+static const uint32_t kSeeds[2][4] = {{0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A},
+                                      {0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19}};
+static const uint32_t kRngRvas[2] = {0x5E2428, 0x5E243C};
+
+static void Seed() {
+    for (int i = 0; i < 2; ++i) memcpy(static_cast<uint8_t*>(GameRva(kRngRvas[i])) + 4, kSeeds[i], 16);
+}
+
+void NetplayOnNewBattle() {
+    if (g_mode == 0) return;
+    uint32_t before[2][4];
+    for (int i = 0; i < 2; ++i) memcpy(before[i], static_cast<uint8_t*>(GameRva(kRngRvas[i])) + 4, 16);
+    Seed();
+    Log("netplay: new battle - fight random generators were %08X %08X %08X %08X / %08X %08X %08X %08X, set to the "
+        "netplay seed",
+        before[0][0], before[0][1], before[0][2], before[0][3], before[1][0], before[1][1], before[1][2], before[1][3]);
+}
+
+// Render thread, every presented frame: outside fights the fight generators
+// are held at the fixed seed, so the battle is built (character select ->
+// loading) from the same random state in both games. (Seeding only at the
+// battle's first update left everything randomized while it was being
+// created different between the two games: desync from frame 15.)
+void NetplayOnFrame() {
+    if (g_mode != 2 || g_session) return;
+    Seed();
+}
+
+void NetplayNoteChecksum(unsigned frame, uint32_t value, uint32_t charHash) {
+    if (!g_session) return;
+    Ck& c = CkFor((int)frame);
+    if (c.mineFinal) return;  // already sent; a re-run past that point would be a bug
+    c.mine = value;
+    c.chMine = charHash;
+    c.haveMine = true;
+}
+
+bool NetplayEnabled() { return g_mode != 0; }
+bool NetplaySessionActive() { return g_session; }
+void* NetplayLocalInput() { return g_localIn; }
+void* NetplayRemoteInput() { return g_remoteIn; }
+float NetplayPingMs() { return g_ping; }
+int NetplayDelay() { return g_delay; }
+
+bool NetplayBeginFight() {
+    void *p1, *p2;
+    int s1, s2;
+    ResolvePlayers(&p1, &p2, &s1, &s2);
+    if (!p1 || !p2 || p1 == p2) {
+        Log("netplay: can't run in this fight - P1/P2 inputs %p / %p (slots %d / %d). Start a 2-player versus with "
+            "two controllers (P2 can be the keyboard).",
+            p1, p2, s1, s2);
+        return false;
+    }
+    if (g_side == 2) {  // this copy plays P2: "local" is P2's input object
+        void* t = p1;
+        p1 = p2;
+        p2 = t;
+        int ts = s1;
+        s1 = s2;
+        s2 = ts;
+    }
+    ++g_fightId;
+    memset(g_ck, 0, sizeof(g_ck));
+    for (Ck& c : g_ck) c.frame = -1;
+    g_ckMatched = g_ckDesyncs = 0;
+    g_firstDesync = -1;
+    g_haveRemoteAdv = false;
+    g_remoteAdv = g_lastLocalAdv = 0;
+    g_lastSyncWait = g_syncWaits = g_totalSyncWaits = 0;
+    AcquireSRWLockExclusive(&g_trueLock);
+    memcpy(g_trueLocal, static_cast<uint8_t*>(p1) + kCurStateOffset, kStateBytes);
+    memcpy(g_trueRemote, static_cast<uint8_t*>(p2) + kCurStateOffset, kStateBytes);
+    ReleaseSRWLockExclusive(&g_trueLock);
+    g_localIn = p1;
+    g_remoteIn = p2;
+    g_localQ = QueueOf(p1);
+    g_remoteQ = QueueOf(p2);
+    memset(g_local, 0, sizeof(g_local));
+    memset(g_remote, 0, sizeof(g_remote));
+    memset(g_used, 0, sizeof(g_used));
+    memset(p_local, 0, sizeof(p_local));
+    memset(p_remote, 0, sizeof(p_remote));
+    memset(g_link, 0, sizeof(g_link));
+    // Frames before the delay has passed have neutral input on both sides.
+    g_localTop = g_remoteTop = g_delay - 1;
+    p_localTop = p_remoteTop = g_delay - 1;
+    g_usedTop = -1;
+    g_peerAck = p_ackFromUs = g_delay - 1;
+    p_frame = 0;
+    g_localState = g_p2State = In{};
+    g_loggedStates = 0;
+    g_latch = -1;
+    g_ping = -1;
+    g_session = true;
+    g_totalRollbacks = g_totalStalls = g_totalFrames = 0;
+    g_liveFrames = g_rollbacks = g_resimFrames = g_maxDepth = g_stalls = 0;
+    g_rollbackMs = g_rollbackMaxMs = 0;
+    g_sent = g_lost = 0;
+    Log("netplay: fight %u started - local P%d input %p (slot %d), remote P%d input %p (slot %d)", g_fightId, g_side, p1,
+        s1, 3 - g_side, p2, s2);
+    return true;
+}
+
+void NetplayEndFight(const char* why) {
+    if (!g_session) return;
+    LogStats("last stretch");
+    Log("netplay: fight over (%s) - %u frames, %u rollbacks, %u stalls", why, g_totalFrames, g_totalRollbacks,
+        g_totalStalls);
+    if (g_mode == 2)
+        Log("netplay: sync check - %u checksums matched, %u DESYNCS%s", g_ckMatched, g_ckDesyncs,
+            g_ckDesyncs ? " (see the first DESYNC line above)" : "");
+    g_session = false;
+    g_localIn = g_remoteIn = g_localQ = g_remoteQ = nullptr;
+}
+
+int NetplayPoll(unsigned nextFrame) {
+    if (!g_session) return -1;
+    if (g_mode == 1) PeerStep();
+    int mismatch = -1;
+    uint8_t pkt[kMaxPacket];
+    int len;
+    while ((len = Recv(pkt)) > 0) {
+        if (pkt[0] == kPktPing && g_mode == 2 && len >= 9) {
+            pkt[0] = kPktPong;
+            Send(pkt, 9);
+        } else if (pkt[0] == kPktTimeSync && len >= 5) {
+            int v;
+            memcpy(&v, pkt + 1, 4);
+            g_remoteAdv = (float)v / 100.f;
+            g_haveRemoteAdv = true;
+        } else if (pkt[0] == kPktChecksum && len >= 9) {
+            int f;
+            uint32_t v;
+            memcpy(&f, pkt + 1, 4);
+            memcpy(&v, pkt + 5, 4);
+            if (f >= 0) {
+                Ck& c = CkFor(f);
+                c.theirs = v;
+                if (len >= 13) memcpy(&c.inTheirs, pkt + 9, 4);
+                if (len >= 17) memcpy(&c.chTheirs, pkt + 13, 4);
+                c.haveTheirs = true;
+                CkCompare(c);
+            }
+        } else if (pkt[0] == kPktInput) {
+            int before = g_remoteTop;
+            int first = ReadInputs(pkt, len, g_remote, &g_remoteTop, &g_peerAck);
+            if (first < 0) continue;
+            for (int f = before + 1; f <= g_remoteTop; ++f) {
+                if (f <= g_usedTop && f < (int)nextFrame && !Same(g_used[f % kRingIn], g_remote[f % kRingIn])) {
+                    if (mismatch < 0 || f < mismatch) mismatch = f;
+                }
+            }
+        } else if (pkt[0] == kPktPong) {
+            double t0;
+            memcpy(&t0, pkt + 1, 8);
+            g_ping = (float)(NowMs() - t0);
+        }
+    }
+    return mismatch;
+}
+
+bool NetplayShouldWait(unsigned frame) {
+    if (!g_session || g_mode != 2 || !g_haveRemoteAdv) return false;
+    float diff = (LocalAdvantage(frame) - g_remoteAdv) / 2.f;
+    // Ahead of the other side: stretch this frame by 2 ms instead of freezing
+    // a whole one. A freeze still ran the rest of the frame update (camera and
+    // the like) on one side only - a desync (two-game test, frame 899).
+    // Stretching frame time can't work: the game runs a fixed 60 updates a
+    // second and makes up late presents with extra updates on its own. So the
+    // side ahead skips whole game frames (a freeze: no game update at all, the
+    // screen is redrawn), at most one per kSyncEvery frames.
+    g_stretching = false;
+    if (diff < 1.f || frame - g_lastSyncWait < kSyncEvery) return false;
+    g_lastSyncWait = frame;
+    ++g_syncWaits;
+    ++g_totalSyncWaits;
+    return true;
+}
+
+bool NetplayTimeSyncSlowing() { return g_session && g_stretching; }
+
+bool NetplayCanAdvance(unsigned frame) { return !g_session || (int)frame <= g_remoteTop + kMaxAhead; }
+
+void NetplayPumpInputs(void* const* inputs, int numInputs) {
+    if (!g_session) return;
+    // Empty every input queue (the game no longer pops them in netplay
+    // fights); keep the local player's and P2's device state.
+    void* done[16];
+    int nDone = 0;
+    auto drain = [&](void* in) {
+        if (!in) return;
+        for (int i = 0; i < nDone; ++i) {
+            if (done[i] == in) return;
+        }
+        if (nDone < 16) done[nDone++] = in;
+        // Take every queued event: the queue holds 5 and the input thread drops
+        // events while it is full, which slow frames (rollbacks) caused when
+        // only one event was taken per frame - presses and releases went
+        // missing. The newest state wins; a button pressed and released in
+        // between still shows as pressed for this frame.
+        uint8_t st[kStateBytes], next[kStateBytes];
+        AcquireSRWLockExclusive(&g_trueLock);  // input thread: no read of the true state mid-update
+        bool any = DeterminismRealPop(QueueOf(in), st);
+        uint32_t seen = 0;
+        int popped = any ? 1 : 0;
+        while (any && popped < 16 && DeterminismRealPop(QueueOf(in), next)) {
+            uint32_t b;
+            memcpy(&b, st, 4);
+            seen |= b;
+            memcpy(st, next, kStateBytes);
+            ++popped;
+        }
+        if (any) {
+            if (in == g_localIn) memcpy(g_trueLocal, st, kStateBytes);
+            if (in == g_remoteIn) memcpy(g_trueRemote, st, kStateBytes);
+        }
+        ReleaseSRWLockExclusive(&g_trueLock);
+        if (!any) return;
+        if (popped > 1) ++g_multiPops;
+        In c = Canonical(st);
+        {
+            const In& before = in == g_localIn ? g_localState : g_p2State;
+            uint32_t last, prev;
+            memcpy(&last, c.s, 4);
+            memcpy(&prev, before.s, 4);
+            uint32_t taps = seen & ~last & ~prev;
+            if (taps) {
+                last |= taps;
+                memcpy(c.s, &last, 4);
+                ++g_taps;
+            }
+        }
+        // Layout aid: the first state changes of every input object, raw.
+        {
+            static void* s_obj[8];
+            static In s_last[8];
+            static int s_count[8];
+            int k = 0;
+            while (k < 8 && s_obj[k] && s_obj[k] != in) ++k;
+            if (k < 8) {
+                if (!s_obj[k]) s_obj[k] = in;
+                In raw;
+                memcpy(raw.s, st, kStateBytes);
+                if (!Same(raw, s_last[k]) && s_count[k] < 25) {
+                    ++s_count[k];
+                    s_last[k] = raw;
+                    char line[200] = "";
+                    for (int o = 0; o < kStateBytes; o += 4) {
+                        uint32_t v;
+                        memcpy(&v, st + o, 4);
+                        wsprintfA(line + lstrlenA(line), "%08X ", v);
+                    }
+                    Log("netplay: input %p%s state %s", in,
+                        in == g_localIn ? " (P1)" : in == g_remoteIn ? " (P2)" : "", line);
+                }
+            }
+        }
+        if (in == g_localIn) {
+            g_localState = c;
+        } else if (in == g_remoteIn) {
+            g_p2State = c;
+        }
+    };
+    drain(g_localIn);
+    drain(g_remoteIn);
+    for (int i = 0; i < numInputs; ++i) drain(inputs[i]);
+}
+
+// ---- pad check (debug): the controller read directly vs what the mod got ----------------
+// Logs every change of the XInput d-pad/buttons and of the local state the mod
+// received, with frame numbers, so missed or stuck inputs show up as a change
+// on one side without a matching change on the other.
+struct XPad {
+    WORD buttons;
+    BYTE lt, rt;
+    SHORT lx, ly, rx, ry;
+};
+struct XPadState {
+    DWORD packet;
+    XPad pad;
+};
+using XGetFn = DWORD(WINAPI*)(DWORD, XPadState*);
+XGetFn g_xget = nullptr;
+bool g_xtried = false;
+WORD g_xprev = 0xFFFF;
+uint32_t g_modPrev = 0xFFFFFFFF;
+unsigned g_xChangeFrame = 0;
+int g_padLogs = 0;
+
+void PadCheck(unsigned frame) {
+    if (!g_padCheck) return;
+    if (frame == 0) {  // new fight
+        g_padLogs = 0;
+        g_xprev = 0xFFFF;
+        g_modPrev = 0xFFFFFFFF;
+    }
+    if (!g_xtried) {
+        g_xtried = true;
+        const wchar_t* dlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
+        for (const wchar_t* d : dlls) {
+            if (HMODULE m = LoadLibraryW(d)) {
+                g_xget = reinterpret_cast<XGetFn>(GetProcAddress(m, "XInputGetState"));
+                if (g_xget) break;
+            }
+        }
+        if (!g_xget) Log("pad check: XInput not available");
+    }
+    if (!g_xget || g_padLogs >= 400) return;
+    WORD x = 0;
+    for (DWORD i = 0; i < 4; ++i) {
+        XPadState s = {};
+        if (g_xget(i, &s) == ERROR_SUCCESS) x |= s.pad.buttons;
+    }
+    uint32_t mod;
+    memcpy(&mod, g_localState.s, 4);
+    if (x != g_xprev) {
+        static const char* const kDir[16] = {"-", "U", "D", "UD", "L", "UL", "DL", "UDL",
+                                             "R", "UR", "DR", "UDR", "LR", "ULR", "DLR", "UDLR"};
+        Log("pad check: frame %u  XInput d-pad %-4s buttons %04X", frame, kDir[x & 0xF], x & 0xFFF0);
+        ++g_padLogs;
+        g_xprev = x;
+        g_xChangeFrame = frame;
+    }
+    if (mod != g_modPrev) {
+        Log("pad check: frame %u    mod got %08X  (%u frames after the last XInput change)", frame, mod,
+            frame - g_xChangeFrame);
+        ++g_padLogs;
+        g_modPrev = mod;
+    }
+}
+
+void NetplayAdvanceLocal(unsigned frame, void* const* inputs, int numInputs) {
+    if (!g_session) return;
+    NetplayPumpInputs(inputs, numInputs);
+    PadCheck(frame);
+    int f = (int)frame + g_delay;
+    In mine = g_localState;
+    if (g_mode == 2 && g_localSource == 1) {  // no second controller needed: repeat the other player
+        int src = f - g_echoFrames;
+        mine = (src >= 0 && src <= g_remoteTop) ? g_remote[src % kRingIn] : In{};
+    }
+    g_local[f % kRingIn] = mine;
+    if (f > g_localTop) g_localTop = f;
+    uint8_t pkt[kMaxPacket];
+    int len = WriteInputs(pkt, g_local, g_peerAck + 1, g_localTop, g_remoteTop);
+    Send(pkt, len);
+    if (frame % 10 == 0) {
+        pkt[0] = kPktPing;
+        double t0 = NowMs();
+        memcpy(pkt + 1, &t0, 8);
+        Send(pkt, 9);
+        if (g_mode == 2) {
+            g_lastLocalAdv = LocalAdvantage(frame);
+            int v = (int)(g_lastLocalAdv * 100.f);
+            pkt[0] = kPktTimeSync;
+            memcpy(pkt + 1, &v, 4);
+            Send(pkt, 5);
+        }
+    }
+    // A checksummed frame that is now final (remote input confirmed, beyond
+    // rollback reach): send ours, compare with theirs if it is here.
+    int ckf = (int)frame - kCkLag;
+    if (ckf >= 0 && ckf % kCkEvery == 0 && ckf <= g_remoteTop) {
+        Ck& c = CkFor(ckf);
+        if (c.haveMine && !c.mineFinal) {
+            c.mineFinal = true;
+            c.inMine = FedHash(ckf);
+            pkt[0] = kPktChecksum;
+            memcpy(pkt + 1, &ckf, 4);
+            memcpy(pkt + 5, &c.mine, 4);
+            memcpy(pkt + 9, &c.inMine, 4);
+            memcpy(pkt + 13, &c.chMine, 4);
+            Send(pkt, 17);
+            CkCompare(c);
+        }
+    }
+    ++g_liveFrames;
+    ++g_totalFrames;
+    if (g_liveFrames >= 600) LogStats("last 10 s");
+}
+
+void NetplaySetLatchFrame(int frame) { g_latch = frame; }
+
+bool NetplayPop(void* queue, void* out, bool* ret) {
+    if (!g_session) return false;
+    if (g_latch < 0) {
+        // Another reader of the players' queues outside our latch (one runs
+        // every frame) would take device events before NetplayPumpInputs
+        // sees them: missed presses, lost releases. It gets "no event".
+        if (queue == g_localQ || queue == g_remoteQ) {
+            ++g_blockedPops;
+            *ret = false;
+            return true;
+        }
+        return false;
+    }
+    In in;
+    if (queue == g_localQ) {
+        in = g_latch <= g_localTop ? g_local[g_latch % kRingIn] : g_localState;
+    } else if (queue == g_remoteQ) {
+        in = Predict(g_latch);
+        g_used[g_latch % kRingIn] = in;
+        if (g_latch > g_usedTop) g_usedTop = g_latch;
+    } else {
+        *ret = false;  // other devices: no new event (state held)
+        return true;
+    }
+    memcpy(out, in.s, kStateBytes);
+    {
+        bool isP1 = (queue == g_localQ) == (g_side == 1);
+        g_fedFrame[g_latch % kCk] = g_latch;
+        memcpy(isP1 ? g_fedP1[g_latch % kCk] : g_fedP2[g_latch % kCk], in.s, kStateBytes);
+    }
+    *ret = true;
+    return true;
+}
+
+void NetplayNoteRollback(int frames, double ms) {
+    ++g_rollbacks;
+    ++g_totalRollbacks;
+    g_resimFrames += frames;
+    if ((unsigned)frames > g_maxDepth) g_maxDepth = frames;
+    g_rollbackMs += ms;
+    if (ms > g_rollbackMaxMs) g_rollbackMaxMs = ms;
+}
+
+void NetplayNoteSave(bool saved, double ms) {
+    if (saved) {
+        ++g_saves;
+        g_saveMs += ms;
+    }
+}
+
+void NetplayNoteFrameWork(double ms) {
+    ++g_workFrames;
+    g_workMs += ms;
+    if (ms > g_workMaxMs) g_workMaxMs = ms;
+    if (ms > 16.7) ++g_workOverBudget;
+}
+
+int NetplayConfirmedFrame() { return g_remoteTop; }
+
+void NetplayNoteCatchUp() { ++g_catchUps; }
+
+void NetplayNoteStall() {
+    ++g_stalls;
+    ++g_totalStalls;
+}
+
+}  // namespace mod

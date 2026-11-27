@@ -15,5 +15,6 @@ void OverlayDraw(HDC dc);       // render thread, before SwapBuffers
 // Data for the graphs, one sample per presented frame (rollback) or per
 // measurement (ping, in ms; none until netplay exists).
 void OverlayPushRollback(int frames);
+void OverlayPushFps(float fps);  // one sample per presented frame (1000 / frame interval)
 void OverlayPushPing(float ms);
 }  // namespace mod

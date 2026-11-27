@@ -22,5 +22,7 @@ bool DeterminismActive();
 // Input queues seen so far (lock + indices + 5-slot ring, 0x12C bytes each).
 // They pair with a kernel semaphore, so savestates keep their bytes live.
 int DeterminismInputQueues(void** out, int max);
+// Pops the game's input queue directly (no rollback/netplay interception).
+bool DeterminismRealPop(void* queue, void* out);
 constexpr unsigned kInputQueueBytes = 0x12C;
 }  // namespace mod

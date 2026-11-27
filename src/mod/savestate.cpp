@@ -11,6 +11,7 @@
 #include "determinism.h"
 #include "battle.h"
 #include "gljournal.h"
+#include "locktrack.h"
 #include "pacing.h"
 #include "stability.h"
 #include "taskgate.h"
@@ -542,7 +543,20 @@ struct KeptBytes {
     size_t n;
     BYTE bytes[0x130];
 };
-KeptBytes g_kept[64];
+constexpr int kMaxKept = 160;
+KeptBytes g_kept[kMaxKept];
+int g_trackedKeptAtLastLoad = 0;
+
+// Locks other threads held at each ring save (by save index).
+constexpr int kHeldSlots = 16;
+constexpr int kHeldPerSave = 48;
+struct HeldAtSave {
+    int n;
+    CRITICAL_SECTION* cs[kHeldPerSave];
+};
+HeldAtSave g_heldAtSave[kHeldSlots];
+const HeldAtSave* g_loadHeldAtSave = nullptr;  // set during a ring load
+unsigned g_gateTimeoutMs = 50;                 // ring saves/loads: wait for running tasks this long
 
 // Runs with other threads suspended and locks held.
 void CopySnap2(bool toSnapshot) {
@@ -568,7 +582,7 @@ void CopySnap2(bool toSnapshot) {
     // Keep the live bytes of locks held by other threads (and of the locks and
     // queues we always keep) across the restore.
     int nk = 0;
-    for (int k = 0; k < g_numKeep && nk < 64; ++k) {
+    for (int k = 0; k < g_numKeep && nk < kMaxKept; ++k) {
         const Keep& kp = g_keep[k];
         if (!kp.always && !HeldByOtherThread(kp.p)) continue;
         if (kp.n > sizeof(g_kept[0].bytes)) continue;
@@ -576,6 +590,28 @@ void CopySnap2(bool toSnapshot) {
         g_kept[nk].n = kp.n;
         memcpy(g_kept[nk].bytes, kp.p, kp.n);
         ++nk;
+    }
+    // Every lock another thread holds right now (locktrack.cpp), wherever it
+    // lives - the scan above only knows .data, the startup frame and Main.
+    {
+        CRITICAL_SECTION* held[96 + kHeldPerSave];
+        int nh = LockTrackHeldByOthers(held, 96);
+        if (g_loadHeldAtSave) {
+            for (int i = 0; i < g_loadHeldAtSave->n && i < kHeldPerSave; ++i) held[nh++] = g_loadHeldAtSave->cs[i];
+        }
+        int added = 0;
+        for (int i = 0; i < nh && nk < kMaxKept; ++i) {
+            BYTE* p = reinterpret_cast<BYTE*>(held[i]);
+            bool dup = false;
+            for (int k = 0; k < nk && !dup; ++k) dup = g_kept[k].p == p;
+            if (dup) continue;
+            g_kept[nk].p = p;
+            g_kept[nk].n = sizeof(CRITICAL_SECTION);
+            memcpy(g_kept[nk].bytes, p, sizeof(CRITICAL_SECTION));
+            ++nk;
+            ++added;
+        }
+        g_trackedKeptAtLastLoad = added;
     }
     // Lock state of every lock candidate before the restore (see below).
     bool haveLive = g_liveLocks && g_liveLocksN >= g_numKeep;
@@ -829,9 +865,14 @@ bool SaveStateRingSave(int ring, RingTimes* times) {
     tm.prepMs = Since(t);
     tm.sounds = g_audioLive ? 0 : AudioStopAll();
     tm.audioMs = Since(t);
-    if (!TaskGateClose(50)) return false;
+    if (!TaskGateClose(g_gateTimeoutMs)) return false;
     tm.gateMs = Since(t);
     CopyAll(true);
+    {
+        // Locks other threads hold in this save's image (see SaveStateRingLoad).
+        HeldAtSave& h = g_heldAtSave[(unsigned)(g_saveIndex + 1) % kHeldSlots];
+        h.n = LockTrackHeldByOthers(h.cs, kHeldPerSave);
+    }
     TaskGateOpen();
     if (g_audioLive) AudioOnSave();
     tm.copyMs = Since(t);
@@ -851,6 +892,9 @@ bool SaveStateRingSave(int ring, RingTimes* times) {
     return true;
 }
 
+void SaveStateSetGateTimeout(unsigned ms) { g_gateTimeoutMs = ms; }
+int SaveStateTrackedLocksKept() { return g_trackedKeptAtLastLoad; }
+
 bool SaveStateRingLoad(int back, RingTimes* times) {
     RingTimes tm = {};
     LARGE_INTEGER t;
@@ -864,10 +908,15 @@ bool SaveStateRingLoad(int back, RingTimes* times) {
                 : g_audioKeepNewer ? AudioRollbackLoad(back)
                                    : AudioStopNewerThan(back);
     tm.audioMs = Since(t);
-    if (!TaskGateClose(50)) return false;
+    if (!TaskGateClose(g_gateTimeoutMs)) return false;
     tm.gateMs = Since(t);
     g_loadBack = back;
+    // A lock another thread held when the target save was taken comes back
+    // "held" by the restore; if that thread has released it since, the next
+    // EnterCriticalSection waits forever. Keep those locks live too.
+    g_loadHeldAtSave = &g_heldAtSave[(unsigned)(g_saveIndex - back) % kHeldSlots];
     CopyAll(false);
+    g_loadHeldAtSave = nullptr;
     g_loadBack = 0;
     TaskGateOpen();
     if (g_audioLive) AudioAfterLoad();  // releases lost by the restore (threads running again)

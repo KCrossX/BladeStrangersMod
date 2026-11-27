@@ -1,5 +1,9 @@
 # Game files (copyrighted, ~1.9 GB) - never commit
 /game/
+# Second game copy for the two-copy netplay test (exe + DLLs + a junction to game\fsroot)
+/game2/
+# Third-party binaries kept for reference (e.g. other rollback mods)
+/New folder/
 /build/
 *.obj
 *.lib
@@ -8,3 +12,7 @@
 *.ilk
 /analysis/
 /tools/steamless/
+# Netplay debugging output and menu recordings (written next to game.exe)
+desync_chars_*.bin
+chars_trace.bin
+macro.bin

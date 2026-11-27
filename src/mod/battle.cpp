@@ -4,6 +4,8 @@
 #include "determinism.h"
 #include "rollback.h"
 #include "latency.h"
+#include "macro.h"
+#include "netplay.h"
 
 #include <windows.h>
 
@@ -75,6 +77,9 @@ int g_inLatch = 0;  // >0 while the input latch (RInput::update) runs
 
 void __fastcall Hook_InputUpdate(void* self, void* edx) {
     RememberInput(self);
+    // Netplay fight: the latch runs inside the rollback driver (GameApp::v7
+    // hook) after the frame's save, with the frame's netplay inputs.
+    if (NetplaySessionActive() && InBattle()) return;
     // Paused and no step queued for this frame: leave the latch untouched so
     // presses made while paused register as presses on the stepped frame.
     if (g_paused && g_stepRequests == 0 && InBattle()) {
@@ -84,6 +89,7 @@ void __fastcall Hook_InputUpdate(void* self, void* edx) {
     LatencyOnInputLatch();
     ++g_inLatch;
     g_inputUpdate(self, edx);
+    MacroAfterInputUpdate(self);
     --g_inLatch;
 }
 
@@ -125,6 +131,7 @@ int StepOnce(void* self, void* edx) {
 }
 
 int __fastcall Hook_BattleUpdate(void* self, void* edx) {
+    if (self != g_battle) NetplayOnNewBattle();  // first update of a new fight: fixed netplay seed
     g_battle = self;
     if (RollbackActive()) return RollbackFrame(self);
     if (g_wantStack) {
@@ -171,6 +178,33 @@ void BattleStep() {
 
 int BattleRawStep(void* self) { return StepOnce(self, nullptr); }
 void BattleAdvanceInputs() { AdvanceInputs(); }
+
+int BattleFrameInputs(void** out, int max) {
+    int n = 0;
+    for (int i = 0; i < kMaxInputs && n < max; ++i) {
+        if (g_inputs[i].self && g_inputs[i].frame == g_frameNo) out[n++] = g_inputs[i].self;
+    }
+    return n;
+}
+
+void BattleLatchInputs(void* const* extra, int numExtra) {
+    ++g_inLatch;
+    void* done[kMaxInputs + 4];
+    int nDone = 0;
+    auto latch = [&](void* in) {
+        if (!in) return;
+        for (int i = 0; i < nDone; ++i) {
+            if (done[i] == in) return;
+        }
+        done[nDone++] = in;
+        g_inputUpdate(in, nullptr);
+    };
+    for (int i = 0; i < numExtra && i < 4; ++i) latch(extra[i]);
+    for (int i = 0; i < kMaxInputs; ++i) {
+        if (g_inputs[i].self && g_inputs[i].frame == g_frameNo) latch(g_inputs[i].self);
+    }
+    --g_inLatch;
+}
 
 void* BattleCurrent() { return InBattle() ? g_battle : nullptr; }
 bool BattleInStep() { return g_inStep; }

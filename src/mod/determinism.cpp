@@ -12,6 +12,8 @@
 #include "clockprobe.h"
 #include "hooks.h"
 #include "log.h"
+#include "macro.h"
+#include "netplay.h"
 #include "pacing.h"
 #include "rollback.h"
 #include "rva.h"
@@ -119,6 +121,8 @@ bool RealPop(void* queue, void* out) { return g_pop(queue, 0, out); }
 bool __fastcall Hook_Pop(void* queue, int edx, void* out) {
     NoteQueue(queue);
     bool handled;
+    if (NetplayPop(queue, out, &handled)) return handled;
+    if (MacroPop(queue, out, &handled)) return handled;
     if (RollbackPop(queue, out, &RealPop, &handled)) return handled;
     int run = RunIndex();
     if (run == 0 && g_step < g_frames) {
@@ -184,10 +188,10 @@ void* g_rngOrig[mod::kRngSlots];
 // callerEsi: the caller's esi (often its `this`; diagnostics only).
 extern "C" uintptr_t __cdecl RecordRng(int slot, uintptr_t obj, uintptr_t ret, uintptr_t callerEsi) {
     using namespace mod;
-    if (uintptr_t alt = RollbackRngRedirect(obj)) return alt;  // drawing-side call in a fight
+    uint32_t r = (uint32_t)((ret >= g_gameBase && ret < g_gameBase + 0x800000) ? ret - g_gameBase : ret);
+    if (uintptr_t alt = RollbackRngRedirect(obj, callerEsi, r)) return alt;  // drawing-side / private call in a fight
     if (RollbackActive()) {
-        uint32_t r = (uint32_t)((ret >= g_gameBase && ret < g_gameBase + 0x800000) ? ret - g_gameBase : ret);
-        RollbackNoteRng(slot, r, obj ? *reinterpret_cast<uint32_t*>(obj + 4) : 0, (unsigned)callerEsi);
+        RollbackNoteRng(slot, r, obj ? *reinterpret_cast<uint32_t*>(obj + 4) : 0, (unsigned)callerEsi, obj);
     }
     int run = RunIndex();
     if (run < 0 || g_step >= g_frames || !g_rng[run]) return 0;
@@ -629,6 +633,8 @@ void Report() {
 }
 
 }  // namespace
+
+bool DeterminismRealPop(void* queue, void* out) { return g_pop ? g_pop(queue, 0, out) : false; }
 
 int DeterminismInputQueues(void** out, int max) {
     int n = g_numQueues < max ? g_numQueues : max;

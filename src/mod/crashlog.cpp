@@ -134,11 +134,18 @@ void LogFault(EXCEPTION_POINTERS* ep) {
 // Last stop before the process dies: runs for exceptions nothing handled.
 LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
 
+void (*g_extra)() = nullptr;  // CrashLogSetExtra
+void RunExtra() {
+    static volatile LONG s_once = 0;
+    if (g_extra && InterlockedExchange(&s_once, 1) == 0) g_extra();
+}
+
 LONG WINAPI LastChance(EXCEPTION_POINTERS* ep) {
     char where[MAX_PATH + 32];
     Where(ep->ContextRecord->Eip, where, sizeof(where));
     Log("FATAL: unhandled exception %08X at %s, tid %lu - the game is about to close",
         ep->ExceptionRecord->ExceptionCode, where, GetCurrentThreadId());
+    RunExtra();
     return g_prevFilter ? g_prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -150,6 +157,7 @@ AbortFn g_abort = nullptr;
 
 void __cdecl Hook_Abort() {
     Log("FATAL: abort() called, tid %lu - the game is about to close", GetCurrentThreadId());
+    RunExtra();
     uintptr_t top = reinterpret_cast<uintptr_t>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
     uintptr_t sp = reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
     Log("  call chain (innermost first; 0x358B..0x35A6 = TLSF heap integrity check):");
@@ -165,6 +173,8 @@ void __cdecl Hook_Abort() {
 }
 
 }  // namespace
+
+void CrashLogSetExtra(void (*fn)()) { g_extra = fn; }
 
 void CrashLogInstall() {
     InitRanges();

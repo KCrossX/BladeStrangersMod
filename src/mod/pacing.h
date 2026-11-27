@@ -17,6 +17,15 @@ namespace mod {
 void PacingInstall(const wchar_t* iniPath);
 void PacingOnFrame();  // render thread, GL context current
 void PacingCycle();
+// Precise mode only: true when the coming present's deadline has already
+// passed (the game is a whole frame behind schedule). PacingConsumeFrame()
+// then moves the schedule on by one frame for an extra game frame run
+// without its own present.
+bool PacingFrameBehind();
+// Netplay time sync: the next present comes `ms` later (the game runs slightly
+// slower in real time; no frame is skipped or repeated).
+void PacingDelayNextFrame(double ms);
+void PacingConsumeFrame();
 // Plays `count` beeps without blocking the caller (mode feedback).
 void BeepAsync(unsigned freq, unsigned ms, int count);
 }  // namespace mod

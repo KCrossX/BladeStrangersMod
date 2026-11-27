@@ -19,7 +19,13 @@ void RollbackToggle();
 // Which part of the frame update is running: 1 GameApp::v7 (mode update,
 // contains the battle step), 2 GameApp::v8 (object update), 0 elsewhere.
 int RollbackFramePhase();
-int RollbackTakeFramesThisFrame();  // frames re-simulated since the last call (overlay graph)
+int RollbackTakeFramesThisFrame();
+void RollbackLogResimProfile();
+// Logs the recorded random draws of frames first..last (still in the history ring).
+void RollbackDumpFrames(unsigned first, unsigned last);
+void RollbackDumpEvents();
+// Writes the two characters' fingerprinted memory of `frame` to desync_chars_f<frame>.bin.
+bool RollbackWriteCharDump(unsigned frame);  // the last netplay driver events (rollbacks, freezes, saves)  // logs (and resets) the per-part cost of re-simulated frames  // frames re-simulated since the last call (overlay graph)
 bool RollbackInResim();  // inside a re-simulated frame (F12 test)
 unsigned RollbackCurrentFrame();  // F12 test frame being simulated
 bool RollbackActive();
@@ -29,10 +35,10 @@ void RollbackOnFrame();           // render thread, once per frame (stats)
 // Hooks used by determinism.cpp (input queue pop, RNG calls).
 // Returns true if it handled the pop (result in *ret).
 bool RollbackPop(void* queue, void* out, bool (*realPop)(void* queue, void* out), bool* ret);
-void RollbackNoteRng(int slot, unsigned ret, unsigned state, unsigned callerEsi);
+void RollbackNoteRng(int slot, unsigned ret, unsigned state, unsigned callerEsi, uintptr_t obj);
 // RNG call outside the battle step: returns a private copy of the RNG object
 // to use instead (render-side randomness), or 0 to use the real one.
-uintptr_t RollbackRngRedirect(uintptr_t obj);
+uintptr_t RollbackRngRedirect(uintptr_t obj, uintptr_t callerEsi, uint32_t retRva);
 // Clock read inside the battle step during the F12 test (clockprobe.cpp):
 // api 0 = game timer, 1 = QPC, 2 = timeGetTime, 3 = GetTickCount.
 void RollbackNoteClock(int api, unsigned caller);

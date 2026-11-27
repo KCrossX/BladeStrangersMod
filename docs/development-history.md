@@ -229,6 +229,63 @@ The user felt the character was sluggish. Measurement showed the game is
 light (whole update 0.3–0.7 ms) and the problem is presentation latency and
 frame pacing; see §6.
 
+### Phase 6 — netplay (2026-11-27, in progress)
+Goal: GGPO-style rollback between two PCs over Steam P2P (the user's choice;
+Angel, a rollback mod for Arcana Heart 3, turned out to use ggrs over the same
+Steam P2P API). Built in steps, each tested by the user:
+
+- **Overlay** (`overlay.cpp`): mod name on the title screen; in fights a
+  bottom-centre strip with ping, rollback and FPS pulse graphs
+  (current / average / peak, FPS: minimum) and the input delay; Insert toggles.
+  The mod checks the game build (PE timestamp) and stays inactive with an
+  on-screen warning on any other build.
+- **The game's own netplay** (research): delay-based with stalls, on Steam
+  lobbies + P2P. Not reused — the mod drives the offline versus mode instead
+  and swaps the remote player's input in at the input latch.
+- **Simulated opponent** (`[netplay] mode=1`): the remote player lives on the
+  same PC behind a fake link (latency, jitter, loss) and repeats P1's input
+  from half a second earlier. It shook out most of the driver:
+  - stalls first skipped the whole frame update → crash in the renderer (stale
+    draw list); then reload+re-run → crashes after hundreds of loads in a row;
+    now a stall skips the game update and only refreshes the render managers;
+  - inputs: directions are part of the button bits; the pad read builds on
+    the object's current state (now fed the true device state); another
+    reader polled the queues every frame and stole events (now blocked in
+    netplay fights); the queue is drained once per frame;
+  - a worker thread's lock rewound by a load (round end) → every lock other
+    threads hold is now tracked and kept live (`locktrack.cpp`);
+  - a re-simulated frame that ended the fight tore the battle down mid-
+    rollback → the finish is held back and netplay stops at the fight's end;
+  - "sluggish": the mod's own frame pacer added a whole extra frame after any
+    frame over 16.7 ms (44–53 fps); fixed, plus catch-up frames;
+  - cost: saves only for frames that can be rolled back to; re-simulation saves
+    only the first unconfirmed frame; the render managers' update is skipped
+    in re-simulated frames (F12-verified: 0 random-number mismatches).
+- **Two-copy test** (`[netplay] mode=2`, UDP): a second copy in `game2\`
+  (exe + DLLs + a junction to `game\fsroot`) plays P2 by echoing P1. Fixed
+  seed for the fight's generators, per-frame checksums of the fight's random
+  draws plus the inputs both sides fed, time sync (the side ahead freezes
+  single frames — stretching frame time cannot work: the game makes up late
+  frames with extra updates). A **menu macro** (Home records, End replays in
+  every open copy, waiting for each screen) takes both copies into the same
+  fight with one key.
+- **Determinism between two processes** — the hunt so far. Each finding moved
+  the first divergence later (frame 15 → 360 → 760 → 900 → … → 827 now). Every
+  cause so far was *drawing/real-time state leaking into the fight's random
+  sequence*:
+  1. the generators were unseeded when the battle was built (fixed seed held
+     outside fights);
+  2. frozen frames still ran the battle step and other updates;
+  3. sound-variant picks draw only when a sound channel is free — real-time
+     audio state;
+  4. visual effects (LEffect) outlive the fight's use of them until the
+     renderer releases them, drawing a number every frame;
+  5. the display code (afterimage trail, stage objects) draws from the fight's
+     generator, and its state follows drawing.
+  Sound, effect and display draws now go to a private generator during
+  netplay. Inputs were confirmed identical on every frame. Per-frame
+  character dumps (`chars_trace.bin`) with an offline diff found cause 5.
+
 ---
 
 ## 4. What we learned about the engine
@@ -392,14 +449,25 @@ The savestate is dropped automatically when the battle ends.
 | `src/mod/determinism.*`, `clockprobe.*` | F11 determinism test, RNG hooks, clock-read probe |
 | `src/mod/arena.*` | Heap arenas allocated with write-watch |
 | `src/mod/snap2.*` | Incremental dirty-page snapshots with a ring of 8 |
-| `src/mod/rollback.*` | F12 rollback stress test (frame unit GameApp v7 + v8), render-side RNG copy, desync diagnostics |
+| `src/mod/rollback.*` | F12 rollback stress test; netplay driver (rollback, stalls, catch-up, saves of unconfirmed frames); private generators (render, sound, effects, display); desync dumps |
+| `src/mod/netplay.*` | Netplay core: input exchange and prediction, simulated link / UDP, time sync, checksums, device read and queue handling |
+| `src/mod/locktrack.*` | Locks held by other threads (kept live by loads) |
+| `src/mod/macro.*` | Menu macro: record (Home) and replay (End) the trip into a fight |
+| `src/mod/overlay.*`, `version.h` | Title label, in-fight stats strip, build check warning |
+| `src/mod/frameprof.h` | Per-frame time breakdown for slow-frame reports |
 | `tools/*.ps1` | Proxy generator, RTTI extractor, disassembler, pool scanner, thread snapshot |
 
 **Hotkeys:** F1 save · F2 load · F3 stack log · F4 memory diff · F5 allocation
 profile · F6 pause · F7 frame advance · F8 double speed · F9 glFinish ·
-F10 cycle pacing · F11 determinism test · F12 rollback stress test. Controller:
-right stick click = save, left stick click = load. Low beep = request refused
-(see log).
+F10 cycle pacing · F11 determinism test · F12 rollback stress test · Insert
+stats strip · Home record menu macro · End play menu macro (all copies).
+Controller: right stick click = save, left stick click = load. Low beep =
+request refused (see log).
+
+**Two-copy netplay test:** `game\bsmod.ini` and `game2\bsmod.ini` carry
+`[netplay] mode=2` with `side`, `port`, `remote`, `local_input` (game2 echoes
+P1); `game2\bsmod.ini` reads the macro from `..\game\macro.bin`. `build.ps1
+-Install` installs into both folders.
 
 ---
 
@@ -420,6 +488,13 @@ right stick click = save, left stick click = load. Low beep = request refused
   (restart, big effects).
 - Tested on a single PC.
 - All addresses are for one game build (PE timestamp 1617093048).
+- **Netplay is not in sync yet:** two copies still diverge after ~14 s of a
+  fight (frame 827 in the last test). Steam P2P is not implemented (UDP only).
+- At high latency (≥140 ms round trip) deep rollbacks still cost 10–20 ms;
+  a re-run frame costs ~1.3 ms (object update ~0.9 of it) plus ~4 ms per load.
+- The character trace finds the characters through their display-code random
+  draws, which now go to the private generator — it needs another way to
+  find them.
 
 ## 10. Next steps
 
@@ -428,5 +503,8 @@ right stick click = save, left stick click = load. Low beep = request refused
    snapshots, desync-free re-simulation of the whole frame update (GameApp
    v7 + v8), live audio, GPU state checked, diagnostics behind a switch.
    Optional: shrink the 1.2 GB shadow.
-3. **Phase 6 — rollback** over the game's existing Steam P2P lobby/transport,
-   injecting remote input at `RNetInput`'s latch hook point.
+3. **Phase 6 — netplay** (in progress): driver, simulated link, UDP two-copy
+   test, time sync, checksums and the menu macro are done. Next: find the
+   remaining cross-process desync (fix the character trace, then continue the
+   per-frame diff), then Steam P2P (lobbies, invites), then cheaper deep
+   rollbacks (the per-object update in re-simulated frames).

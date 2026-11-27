@@ -19,6 +19,11 @@ void* BattleCurrent();
 int BattleRawStep(void* self);
 // Runs the input latch once more for every RInput updated this frame.
 void BattleAdvanceInputs();
+// RInput objects the game updated this presented frame.
+int BattleFrameInputs(void** out, int max);
+// Netplay latch: runs RInput::update once on `extra` and on every RInput
+// updated this frame (each object once).
+void BattleLatchInputs(void* const* extra, int numExtra);
 // True while the render thread is inside the battle update (one sim step).
 bool BattleInStep();
 bool BattleInLatch();  // inside the input latch (live or replayed)

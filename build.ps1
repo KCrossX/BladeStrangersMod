@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $sources = @(
     'src\proxy\proxy.cpp', 'src\proxy\winmm_forwards.cpp',
     'src\mod\main.cpp', 'src\mod\log.cpp', 'src\mod\iat.cpp', 'src\mod\winmm_wraps.cpp',
-    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp', 'src\mod\savestate.cpp', 'src\mod\crashlog.cpp', 'src\mod\allocprof.cpp', 'src\mod\latency.cpp', 'src\mod\pacing.cpp', 'src\mod\audio.cpp', 'src\mod\gljournal.cpp', 'src\mod\stability.cpp', 'src\mod\taskgate.cpp', 'src\mod\texbackup.cpp', 'src\mod\glstate.cpp', 'src\mod\bufbackup.cpp', 'src\mod\determinism.cpp', 'src\mod\clockprobe.cpp', 'src\mod\arena.cpp', 'src\mod\snap2.cpp', 'src\mod\rollback.cpp', 'src\mod\overlay.cpp'
+    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp', 'src\mod\savestate.cpp', 'src\mod\crashlog.cpp', 'src\mod\allocprof.cpp', 'src\mod\latency.cpp', 'src\mod\pacing.cpp', 'src\mod\audio.cpp', 'src\mod\gljournal.cpp', 'src\mod\stability.cpp', 'src\mod\taskgate.cpp', 'src\mod\texbackup.cpp', 'src\mod\glstate.cpp', 'src\mod\bufbackup.cpp', 'src\mod\determinism.cpp', 'src\mod\clockprobe.cpp', 'src\mod\arena.cpp', 'src\mod\snap2.cpp', 'src\mod\rollback.cpp', 'src\mod\overlay.cpp', 'src\mod\netplay.cpp', 'src\mod\locktrack.cpp', 'src\mod\macro.cpp'
 ) | ForEach-Object { "`"$(Join-Path $root $_)`"" }
 
 $opt = if ($Debug) { '/Od /Zi' } else { '/O2 /Zi' }
@@ -31,7 +31,7 @@ $mhBuild = "cl /nologo /c /W3 /MT $opt /Fo`"$mhObj\\`" /Fd`"$mhObj\\`" $($mhSour
 $cl = "cl /nologo /std:c++17 /W4 /EHsc /MT $opt /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE " +
       "/I`"$mh\include`" /Fo`"$out\\`" /Fd`"$out\\`" /LD $($sources -join ' ') " +
       "/link /DEF:`"$root\src\proxy\winmm.def`" /OUT:`"$out\winmm.dll`" /PDB:`"$out\winmm.pdb`" /IMPLIB:`"$out\winmm.lib`" /DEBUG /INCREMENTAL:NO /MAP:`"$out\winmm.map`" " +
-      "`"$out\minhook.lib`" kernel32.lib user32.lib gdi32.lib opengl32.lib"
+      "`"$out\minhook.lib`" kernel32.lib user32.lib gdi32.lib opengl32.lib ws2_32.lib"
 
 $env:PATH = "$(Split-Path $vswhere);$env:PATH"   # vcvarsall calls vswhere itself
 $ErrorActionPreference = 'Continue'              # cl writes diagnostics to stderr
@@ -45,6 +45,11 @@ if ($Install) {
     Copy-Item "$out\winmm.dll" (Join-Path $root 'game\winmm.dll') -Force
     Copy-Item "$out\winmm.pdb" (Join-Path $root 'game\winmm.pdb') -Force
     "Installed to game\winmm.dll"
+    if (Test-Path (Join-Path $root 'game2\game.exe')) {  # second copy for the two-copy netplay test
+        Copy-Item "$out\winmm.dll" (Join-Path $root 'game2\winmm.dll') -Force
+        Copy-Item "$out\winmm.pdb" (Join-Path $root 'game2\winmm.pdb') -Force
+        "Installed to game2\winmm.dll"
+    }
     $ini = Join-Path $root 'game\bsmod.ini'
     if (-not (Test-Path $ini)) { Copy-Item (Join-Path $root 'config\bsmod.ini') $ini; "Installed default game\bsmod.ini" }
 }

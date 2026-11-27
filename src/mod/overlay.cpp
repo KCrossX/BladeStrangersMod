@@ -8,6 +8,8 @@
 #include "battle.h"
 #include "hooks.h"
 #include "log.h"
+#include "macro.h"
+#include "netplay.h"
 #include "rva.h"
 #include "version.h"
 
@@ -69,8 +71,13 @@ struct Series {
         for (int i = 0; i < n; ++i) p = At(i) > p ? At(i) : p;
         return p;
     }
+    float Min() const {
+        float m = n ? At(0) : 0;
+        for (int i = 1; i < n; ++i) m = At(i) < m ? At(i) : m;
+        return m;
+    }
 };
-Series g_rollback, g_ping;
+Series g_rollback, g_ping, g_fps;
 
 bool OnTitleScreen() {
     auto mode = *static_cast<uintptr_t**>(GameRva(rva::kCurrentModeGlobal));
@@ -151,7 +158,12 @@ void MiniGraph(float x, float y, float w, float h, const Series& s, float minSca
 // [ping graph] Ping 48 / 45 / 60 ms | [rollback graph] Rollback 2 / 0.4 / 7 f | Delay --
 void Strip(HDC dc, int w, int h) {
     const Font& f = g_small;
-    char ping[64], rb[64], delay[32];
+    char ping[64], rb[64], delay[32], fps[64];
+    if (g_fps.n)
+        _snprintf_s(fps, sizeof(fps), _TRUNCATE, "FPS %.0f / %.0f / %.0f", g_fps.At(g_fps.n - 1), g_fps.Avg(),
+                    g_fps.Min());
+    else
+        lstrcpyA(fps, "FPS --");
     if (g_ping.n)
         _snprintf_s(ping, sizeof(ping), _TRUNCATE, "Ping %.0f / %.0f / %.0f ms", g_ping.At(g_ping.n - 1), g_ping.Avg(),
                     g_ping.Peak());
@@ -162,12 +174,16 @@ void Strip(HDC dc, int w, int h) {
                     g_rollback.Avg(), g_rollback.Peak());
     else
         lstrcpyA(rb, "Rollback --");
-    lstrcpyA(delay, "Delay --");  // input delay: netplay
+    if (NetplaySessionActive())
+        _snprintf_s(delay, sizeof(delay), _TRUNCATE, "Delay %df", NetplayDelay());
+    else
+        lstrcpyA(delay, "Delay --");
 
     float pad = f.px * 0.7f, gap = f.px * 0.5f, sep = f.px * 1.2f;
     float gw = f.px * 4.5f, barH = f.px * 1.9f, gh = barH - f.px * 0.7f;
     float tw1 = (float)TextWidth(dc, f, ping), tw2 = (float)TextWidth(dc, f, rb), tw3 = (float)TextWidth(dc, f, delay);
-    float total = pad + gw + gap + tw1 + sep + gw + gap + tw2 + sep + tw3 + pad;
+    float tw4 = (float)TextWidth(dc, f, fps);
+    float total = pad + gw + gap + tw1 + sep + gw + gap + tw2 + sep + tw3 + sep + gw + gap + tw4 + pad;
     float x = (w - total) * 0.5f, y = h - barH - f.px * 0.4f;
     Rect(x, y, total, barH, 0.05f, 0.05f, 0.08f, 0.6f);
     float gy = y + (barH - gh) * 0.5f, base = y + barH * 0.5f + f.px * 0.36f;
@@ -181,6 +197,10 @@ void Strip(HDC dc, int w, int h) {
     Text(f, cx, base, rb, 0.92f, 0.92f, 0.95f);
     cx += tw2 + sep;
     Text(f, cx, base, delay, 0.92f, 0.92f, 0.95f);
+    cx += tw3 + sep;
+    MiniGraph(cx, gy, gw, gh, g_fps, 60.f, 0.45f, 0.95f, 0.45f);
+    cx += gw + gap;
+    Text(f, cx, base, fps, 0.92f, 0.92f, 0.95f);
 }
 
 }  // namespace
@@ -198,12 +218,14 @@ void OverlaySetUnsupported(unsigned long peTimestamp) {
 void OverlayToggleStats() { g_showStats = !g_showStats; }
 void OverlayPushRollback(int frames) { g_rollback.Push((float)frames); }
 void OverlayPushPing(float ms) { g_ping.Push(ms); }
+void OverlayPushFps(float fps) { g_fps.Push(fps); }
 
 void OverlayDraw(HDC dc) {
     bool inFight = !g_unsupported && BattleCurrent() != nullptr;
     bool label = g_unsupported || (g_showLabel && !inFight);
     bool stats = g_showStats && inFight;
-    if (!label && !stats) return;
+    const char* macro = MacroStatus();
+    if (!label && !stats && !macro[0]) return;
     if (!wglGetCurrentContext()) return;
     if (!g_glLoaded) LoadGl();
 
@@ -289,6 +311,12 @@ void OverlayDraw(HDC dc) {
         }
     }
     if (stats) Strip(dc, w, h);
+    if (macro[0]) {  // menu macro recording / playing: top centre, in red
+        int tw = TextWidth(dc, g_small, macro);
+        float x = (float)(w - tw) * 0.5f, y = 10.f + small * 1.2f;
+        Rect(x - 8, y - small - 2, (float)tw + 16, small * 1.6f, 0.f, 0.f, 0.f, 0.6f);
+        Text(g_small, x, y, macro, 1.f, 0.35f, 0.35f);
+    }
 
     // ---- restore -------------------------------------------------------------------------------
     glMatrixMode(GL_MODELVIEW);
