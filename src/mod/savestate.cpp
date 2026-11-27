@@ -92,6 +92,12 @@ struct Keep {
 Keep* g_keep = nullptr;
 int g_numKeep = 0, g_capKeep = 0, g_numStrong = 0;
 
+// [savestate] audio_live: saves and loads no longer stop every sound; a load
+// keeps the audio manager, its channels and sound-data reference counts live
+// (audio.cpp). Needs audio_private=1 (per-sound objects outside Main).
+bool g_audioLive = false;
+int g_audioRangesKept = 0;
+
 // Live state of each lock candidate, captured at every load (sized at scan time:
 // loads run with other threads suspended and must not allocate).
 struct LiveLock {
@@ -578,9 +584,11 @@ void CopySnap2(bool toSnapshot) {
             g_liveLocks[k] = {cs->LockCount, cs->RecursionCount, cs->OwningThread};
         }
     }
+    if (g_audioLive) AudioKeepCapture();  // sounds keep playing through the load
     Snap2Load(g_loadBack);
     for (int k = 0; k < nk; ++k) memcpy(g_kept[k].p, g_kept[k].bytes, g_kept[k].n);
     g_keptAtLastLoad = nk;
+    if (g_audioLive) g_audioRangesKept = AudioKeepRestore();
     // A lock that is free now must stay free. Saves no longer pause other
     // threads, so a save can capture a lock while another thread holds it;
     // restoring that "held" state left the game waiting on a lock nobody
@@ -755,6 +763,10 @@ void SaveStateConfigure(const wchar_t* iniPath) {
     // Default 0. (Briefly 1 after two crashes that turned out to be the
     // second-baseline bug in snap2.cpp, not this.)
     g_suspendOnSave = GetPrivateProfileIntW(L"savestate", L"suspend_on_save", 0, iniPath) != 0;
+    g_audioLive = GetPrivateProfileIntW(L"savestate", L"audio_live", 1, iniPath) != 0 &&
+                  GetPrivateProfileIntW(L"savestate", L"audio_private", 1, iniPath) != 0;
+    Log("savestate: %s", g_audioLive ? "sounds keep playing through saves and loads (audio_live=1)"
+                                     : "every save and load stops all sounds");
     Log("savestate: configured heaps = %s (+ .data), incremental saves %s other threads", ids,
         g_suspendOnSave ? "suspend" : "do not suspend");
     Snap2Init(GetPrivateProfileIntW(L"savestate", L"parallel_query", 1, iniPath) != 0);
@@ -812,12 +824,13 @@ bool SaveStateRingSave(int ring, RingTimes* times) {
     g_ringSize = ring;
     g_snap2NeedBaseline = baseline;
     tm.prepMs = Since(t);
-    tm.sounds = AudioStopAll();
+    tm.sounds = g_audioLive ? 0 : AudioStopAll();
     tm.audioMs = Since(t);
     if (!TaskGateClose(50)) return false;
     tm.gateMs = Since(t);
     CopyAll(true);
     TaskGateOpen();
+    if (g_audioLive) AudioOnSave();
     tm.copyMs = Since(t);
     tm.pages = Snap2LastStats().dirtyPages;
     if (baseline) {
@@ -840,7 +853,7 @@ bool SaveStateRingLoad(int back, RingTimes* times) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     if (!g_state.valid || !g_useSnap2 || BattleCurrent() != g_state.battle || back >= Snap2Saves()) return false;
-    tm.sounds = AudioStopAll();
+    tm.sounds = g_audioLive ? AudioRollbackLoad(back) : AudioStopAll();  // (live: sounds kept, not stopped)
     tm.audioMs = Since(t);
     if (!TaskGateClose(50)) return false;
     tm.gateMs = Since(t);
@@ -928,7 +941,7 @@ bool SaveStateSave() {
     bool scanned = RefreshLocks(battle);
     double scanMs = MsSince(t);
     QueryPerformanceCounter(&t);
-    int sounds = AudioStopAll();  // snapshot must contain no playing sounds
+    int sounds = g_audioLive ? 0 : AudioStopAll();  // (audio_live=0) snapshot must contain no playing sounds
     if (!TaskGateClose(100)) {
         Log("savestate: save refused - an engine task is still running; try again");
         BeepAsync(300, 200, 1);
@@ -936,6 +949,7 @@ bool SaveStateSave() {
     }
     CopyAll(true);
     TaskGateOpen();
+    if (g_audioLive) AudioOnSave();
     GlJournalOnSave();  // GL calls only outside CopyAll (threads suspended there)
     TexBackupOnSave();
     BufBackupOnSave();
@@ -976,7 +990,9 @@ bool SaveStateLoad() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     g_keptAtLastLoad = 0;
-    int sounds = AudioStopAll();  // XAudio2 must hold no voices into Main
+    // Sounds started after the save have not happened in the restored timeline
+    // (audio_live=1); with audio_live=0 everything stops.
+    int sounds = g_audioLive ? AudioStopNewerThan(0) : AudioStopAll();
     if (!TaskGateClose(100)) {
         Log("savestate: load refused - an engine task is still running; try again");
         BeepAsync(300, 200, 1);
@@ -990,8 +1006,9 @@ bool SaveStateLoad() {
     GlStateRestore();   // last: the texture restore above rebinds textures
     BattleSetFrameCount(g_state.battleFrame);
     Log("savestate: LOADED battle frame %u (was at %u) in %.1f ms, %d locks kept live, %d locks freed (held in the "
-        "save, free now), %d sounds stopped",
-        g_state.battleFrame, from, MsSince(t), g_keptAtLastLoad, g_locksFreedAtLastLoad, sounds);
+        "save, free now), %d sounds stopped, %d audio ranges kept live",
+        g_state.battleFrame, from, MsSince(t), g_keptAtLastLoad, g_locksFreedAtLastLoad, sounds,
+        g_audioLive ? g_audioRangesKept : 0);
     if (g_useSnap2) {
         Snap2Stats s = Snap2LastStats();
         Log("savestate: snap2 load: %u pages, %u KB copied in %.2f ms", s.dirtyPages, s.bytes / 1024, s.ms);

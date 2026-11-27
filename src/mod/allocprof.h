@@ -8,6 +8,11 @@ namespace mod {
 // Main bytes and which .data words the battle step writes, then reports which
 // allocations those writes landed in.
 void AllocProfInstall();
+// Main-heap allocations made with the audio lock held go to the game's CRT
+// heap instead (outside every snapshot). Report logs counts and callers.
+void AllocProfSetAudioPrivate(bool on);
+void AllocProfAudioReport();
+bool AllocProfInMain(const void* p);  // inside the Main heap's arena
 // Highest end address ever handed out by this RFixedSizeHeap (0 if unknown).
 uintptr_t HeapHighWater(void* heap);
 // Describes the tracked Main block containing addr (caller, mode, phase).

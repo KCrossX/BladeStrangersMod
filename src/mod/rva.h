@@ -26,6 +26,8 @@ constexpr uint32_t kArenaAlloc = 0x2ED8B0;  // __fastcall(size): GlobalAlloc(0, 
 
 constexpr uint32_t kGameTimer = 0x2C9EE0;  // microseconds since start (QPC based), uint64 cdecl()
 
+constexpr uint32_t kCrtMalloc = 0x3FA430;  // CRT malloc (operator new's fallback when no heap is set)
+constexpr uint32_t kCrtFree = 0x3FA42B;    // CRT free (operator delete frees [p-4] for pointers outside the heap)
 constexpr uint32_t kCrtAbort = 0x3FEFF5;  // CRT abort() -> __fastfail(7); called by TLSF integrity checks
 
 constexpr uint32_t kPacerGlobal = 0x5F36AC;          // frame pacer: +0x20 mode (2 timer, 1 vsync), +0x60 fps
@@ -36,6 +38,8 @@ constexpr uint32_t kFramePacingSleepRet2 = 0x2B3A1A;  // same, clamped-wait bran
 constexpr uint32_t kHeapContextGlobal = 0x5F3718;  // -> {bool enabled; RHeap* current; ...}
 constexpr uint32_t kAudioManagerGlobal = 0x5F3710; // audio manager*, 32 channels at +0x88, CRITICAL_SECTION at +0x108
 constexpr uint32_t kAudioChannelStop = 0x2FE590;   // channel stop, thiscall(ch, unused) ret 4
+constexpr uint32_t kAudioBehaviorList = 0x5EA7E8; // active RAudioBehavior list: head, tail (+4), count (+8)
+constexpr uint32_t kAudioPlay = 0x2F5D50;          // play on channel: thiscall(mgr, idx, RSoundData*, ?, ?) ret 0x10, floats in xmm2/xmm3
 constexpr uint32_t kOperatorNew = 0x29CAF0;     // __fastcall(size)
 constexpr uint32_t kOperatorDelete = 0x29CB50;  // __fastcall(ptr)
 constexpr uint32_t kHeapAlloc = 0x2FF6D0;       // RFixedSizeHeap::v1 thiscall(size, align)

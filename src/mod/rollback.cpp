@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "audio.h"
 #include "battle.h"
 #include "bufbackup.h"
 #include "hooks.h"
@@ -69,6 +70,7 @@ unsigned g_frame = 0;      // next sim frame to step
 bool g_injecting = false;  // resimulation: pops come from the history
 bool g_inResim = false;    // inside a re-simulated frame (GameApp::v7 replay)
 bool g_battleFinished = false;  // a battle step returned 1 (mode finished)
+int g_phase = 0;           // 1 inside GameApp::v7 (mode update), 2 inside v8, 0 elsewhere
 DWORD g_mainTid = 0;       // render thread (sets on start)
 unsigned g_injectFrame = 0;
 int g_injectCursor = 0;
@@ -296,7 +298,9 @@ void* g_appSelf = nullptr;
 bool g_replayLate = true;  // [rollback] replay_late
 
 void __fastcall Hook_AppLate(void* self, void* edx, float arg) {
+    g_phase = 2;
     g_appLate(self, edx, arg);
+    g_phase = 0;
     if (!g_active || g_frame == 0) return;
     FrameRec& rec = Rec(g_frame - 1);  // the step that just ran (live)
     if (rec.frame != g_frame - 1) return;
@@ -309,7 +313,11 @@ void __fastcall Hook_AppLate(void* self, void* edx, float arg) {
 void ReplayLate(unsigned frame) {
     const FrameRec& rec = Rec(frame);
     if (!g_replayLate || !g_appSelf || rec.frame != frame || !rec.haveLate) return;
+    g_inResim = true;
+    g_phase = 2;
     g_appLate(g_appSelf, nullptr, rec.lateArg);
+    g_phase = 0;
+    g_inResim = false;
 }
 
 // One battle step with RNG fingerprinting, for frame g_frame (the v7 driver
@@ -484,6 +492,9 @@ void RollbackInstall(const wchar_t* iniPath) {
 }
 
 void RollbackToggle() { g_requestToggle = true; }
+int RollbackFramePhase() { return g_phase; }
+unsigned RollbackCurrentFrame() { return g_frame; }
+bool RollbackInResim() { return g_inResim; }
 bool RollbackActive() { return g_active; }
 
 void RollbackOnFrame() {
@@ -491,6 +502,7 @@ void RollbackOnFrame() {
     if (battle != g_loggedBattle) {
         if (g_loggedBattle && g_renderRngAlways)
             Log("rollback: fight over - %ld drawing-side random-number calls used the private copy", g_redirected);
+        if (g_loggedBattle) AudioProbeReport("fight");
         g_loggedBattle = battle;
         g_redirected = 0;
     }
@@ -567,7 +579,9 @@ ModeUpdateFn g_modeUpdate = nullptr;
 // Runs one frame's v7 (resim: v8 too, as appUpdate would) and advances g_frame.
 void RunFrame(void* app, bool resim) {
     g_inResim = resim;
+    g_phase = 1;
     g_modeUpdate(app, nullptr);
+    g_phase = 0;
     g_inResim = false;
     ++g_frame;
     if (resim) ReplayLate(g_frame - 1);
@@ -616,6 +630,7 @@ void RollbackModeUpdate(void* app) {
             }
         }
         QueryPerformanceCounter(&c);
+        AudioRollbackDone();  // stop sounds the corrected frames never started
         // Back at frame n: its latch (recorded live this frame) and save.
         ReplayLatch(n);
         SaveStateRingSave(kRing, nullptr);
@@ -634,7 +649,9 @@ void __fastcall Hook_ModeUpdate(void* self, void* edx) {
         RollbackModeUpdate(self);
         return;
     }
+    g_phase = 1;
     g_modeUpdate(self, edx);
+    g_phase = 0;
 }
 
 void InstallModeHook() {

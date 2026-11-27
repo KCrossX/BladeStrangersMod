@@ -4,6 +4,7 @@
 #include <intrin.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "battle.h"
 #include "hooks.h"
@@ -214,7 +215,73 @@ void __fastcall Hook_Delete(void* p, int edx) {
     t_outerCaller = saved;
 }
 
+// ---- audio allocations outside Main ----------------------------------------------------
+// Main-heap allocations made while the audio manager's lock is held (every
+// audio method takes it) come from the game's own CRT malloc instead, so
+// savestates and rollback never rewrite memory that XAudio2's thread calls
+// into. Block format matches operator new's CRT fallback: [p-4] = raw malloc
+// pointer, which the game's operator delete frees for any pointer outside the
+// heap; [p-8] = size (for realloc).
+bool g_audioPrivate = false;
+using CrtMallocFn = void*(__cdecl*)(size_t);
+using CrtFreeFn = void(__cdecl*)(void*);
+CrtMallocFn g_crtMalloc = nullptr;
+CrtFreeFn g_crtFree = nullptr;
+volatile LONG g_audioPrivAllocs = 0, g_audioPrivFrees = 0, g_audioPrivLive = 0;
+struct PrivCaller {
+    uint32_t caller;
+    unsigned count, bytes;
+};
+PrivCaller g_privCallers[24];
+int g_numPrivCallers = 0;
+
+bool InMainArena(void* p) {
+    if (!g_mainHeap) return true;
+    auto base = *reinterpret_cast<uintptr_t*>(static_cast<BYTE*>(g_mainHeap) + 0x34);
+    auto size = *reinterpret_cast<uintptr_t*>(static_cast<BYTE*>(g_mainHeap) + 0x38);
+    auto a = reinterpret_cast<uintptr_t>(p);
+    return a >= base && a < base + size;
+}
+
+void* PrivAlloc(size_t size, size_t align) {
+    if (align < 4) align = 4;
+    auto raw = static_cast<BYTE*>(g_crtMalloc(size + align + 8));
+    if (!raw) return nullptr;
+    uintptr_t p = (reinterpret_cast<uintptr_t>(raw) + 8 + align - 1) & ~(uintptr_t)(align - 1);
+    reinterpret_cast<void**>(p)[-1] = raw;
+    reinterpret_cast<size_t*>(p)[-2] = size;
+    InterlockedIncrement(&g_audioPrivAllocs);
+    InterlockedIncrement(&g_audioPrivLive);
+    return reinterpret_cast<void*>(p);
+}
+
+void PrivFree(void* p) {
+    if (!p) return;
+    g_crtFree(static_cast<void**>(p)[-1]);
+    InterlockedIncrement(&g_audioPrivFrees);
+    InterlockedDecrement(&g_audioPrivLive);
+}
+
+void NotePrivCaller(size_t size) {
+    uint32_t c = (uint32_t)(t_outerCaller ? t_outerCaller - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))
+                                          : 0);
+    EnterCriticalSection(&g_lock);
+    int i = 0;
+    for (; i < g_numPrivCallers; ++i)
+        if (g_privCallers[i].caller == c) break;
+    if (i == g_numPrivCallers && g_numPrivCallers < 24) g_privCallers[g_numPrivCallers++] = {c, 0, 0};
+    if (i < 24) {
+        ++g_privCallers[i].count;
+        g_privCallers[i].bytes += (unsigned)size;
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
 void* __fastcall Hook_HeapAlloc(void* heap, int edx, size_t size, size_t align) {
+    if (g_audioPrivate && heap == g_mainHeap && AudioLockHeldByMe()) {
+        NotePrivCaller(size);
+        return PrivAlloc(size, align);
+    }
     void* r = g_heapAlloc(heap, edx, size, align);
     NoteHighWater(heap, r, size);
     if (heap == g_mainHeap) RecordAlloc(r, size, reinterpret_cast<uintptr_t>(_ReturnAddress()));
@@ -222,11 +289,28 @@ void* __fastcall Hook_HeapAlloc(void* heap, int edx, size_t size, size_t align) 
 }
 
 void __fastcall Hook_HeapFree(void* heap, int edx, void* p) {
+    if (heap == g_mainHeap && p && !InMainArena(p)) {  // an audio block from PrivAlloc
+        PrivFree(p);
+        return;
+    }
     if (heap == g_mainHeap) RecordFree(p, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     g_heapFree(heap, edx, p);
 }
 
 void* __fastcall Hook_HeapRealloc(void* heap, int edx, void* p, size_t size, size_t align) {
+    if (heap == g_mainHeap && p && !InMainArena(p)) {  // grow/shrink an audio block privately
+        void* n = PrivAlloc(size, align);
+        if (n) {
+            size_t old = static_cast<size_t*>(p)[-2];
+            memcpy(n, p, old < size ? old : size);
+            PrivFree(p);
+        }
+        return n;
+    }
+    if (g_audioPrivate && heap == g_mainHeap && !p && AudioLockHeldByMe()) {
+        NotePrivCaller(size);
+        return PrivAlloc(size, align);
+    }
     void* r = g_heapRealloc(heap, edx, p, size, align);
     NoteHighWater(heap, r, size);
     if (heap == g_mainHeap) {
@@ -273,6 +357,27 @@ void AllocProfInstall() {
     HookGame(rva::kHeapAlloc, &Hook_HeapAlloc, &g_heapAlloc, "RFixedSizeHeap::alloc");
     HookGame(rva::kHeapFree, &Hook_HeapFree, &g_heapFree, "RFixedSizeHeap::free");
     HookGame(rva::kHeapRealloc, &Hook_HeapRealloc, &g_heapRealloc, "RFixedSizeHeap::realloc");
+    g_crtMalloc = reinterpret_cast<CrtMallocFn>(GameRva(rva::kCrtMalloc));
+    g_crtFree = reinterpret_cast<CrtFreeFn>(GameRva(rva::kCrtFree));
+}
+
+void AllocProfSetAudioPrivate(bool on) {
+    g_audioPrivate = on;
+    Log("allocprof: audio allocations (made with the audio lock held) %s", on ? "go to the CRT heap, outside every snapshot"
+                                                                             : "stay in the Main heap");
+}
+
+bool AllocProfInMain(const void* p) { return InMainArena(const_cast<void*>(p)); }
+
+void AllocProfAudioReport() {
+    if (!g_audioPrivate) return;
+    Log("  audio blocks outside Main: %ld allocated, %ld freed, %ld live; by caller:", g_audioPrivAllocs,
+        g_audioPrivFrees, g_audioPrivLive);
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_numPrivCallers; ++i)
+        Log("    0x%06X  %6u blocks  %8u bytes", g_privCallers[i].caller, g_privCallers[i].count, g_privCallers[i].bytes);
+    g_numPrivCallers = 0;
+    LeaveCriticalSection(&g_lock);
 }
 
 bool AllocProfFind(uintptr_t addr, AllocInfo* out) {
