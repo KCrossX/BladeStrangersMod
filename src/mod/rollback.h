@@ -12,6 +12,9 @@ namespace mod {
 // calls are fingerprinted when it first runs and checked when re-simulated.
 // Runs silent (sounds are stopped at every save) and without texture/buffer
 // backups, to show what still breaks visually under rollback.
+// Hooks for the desync diagnostics (LEffect lifetime); reads [rollback]
+// render_rng (1 = drawing-side random numbers use a private copy in every fight).
+void RollbackInstall(const wchar_t* iniPath);
 void RollbackToggle();
 bool RollbackActive();
 int RollbackFrame(void* battle);  // replaces the battle step while active
@@ -24,4 +27,7 @@ void RollbackNoteRng(int slot, unsigned ret, unsigned state, unsigned callerEsi)
 // RNG call outside the battle step: returns a private copy of the RNG object
 // to use instead (render-side randomness), or 0 to use the real one.
 uintptr_t RollbackRngRedirect(uintptr_t obj);
+// Clock read inside the battle step during the F12 test (clockprobe.cpp):
+// api 0 = game timer, 1 = QPC, 2 = timeGetTime, 3 = GetTickCount.
+void RollbackNoteClock(int api, unsigned caller);
 }  // namespace mod

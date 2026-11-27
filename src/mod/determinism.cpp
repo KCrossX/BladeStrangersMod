@@ -184,8 +184,8 @@ void* g_rngOrig[mod::kRngSlots];
 // callerEsi: the caller's esi (often its `this`; diagnostics only).
 extern "C" uintptr_t __cdecl RecordRng(int slot, uintptr_t obj, uintptr_t ret, uintptr_t callerEsi) {
     using namespace mod;
+    if (uintptr_t alt = RollbackRngRedirect(obj)) return alt;  // drawing-side call in a fight
     if (RollbackActive()) {
-        if (uintptr_t alt = RollbackRngRedirect(obj)) return alt;
         uint32_t r = (uint32_t)((ret >= g_gameBase && ret < g_gameBase + 0x800000) ? ret - g_gameBase : ret);
         RollbackNoteRng(slot, r, obj ? *reinterpret_cast<uint32_t*>(obj + 4) : 0, (unsigned)callerEsi);
     }

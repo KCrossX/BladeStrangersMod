@@ -71,6 +71,8 @@ void RememberInput(void* self) {
     if (freeSlot >= 0) g_inputs[freeSlot] = {self, g_frameNo};
 }
 
+int g_inLatch = 0;  // >0 while the input latch (RInput::update) runs
+
 void __fastcall Hook_InputUpdate(void* self, void* edx) {
     RememberInput(self);
     // Paused and no step queued for this frame: leave the latch untouched so
@@ -80,15 +82,19 @@ void __fastcall Hook_InputUpdate(void* self, void* edx) {
         return;
     }
     LatencyOnInputLatch();
+    ++g_inLatch;
     g_inputUpdate(self, edx);
+    --g_inLatch;
 }
 
 // Runs the input latch for every RInput updated this frame (for extra sim
 // steps within one presented frame).
 void AdvanceInputs() {
+    ++g_inLatch;
     for (int i = 0; i < kMaxInputs; ++i) {
         if (g_inputs[i].self && g_inputs[i].frame == g_frameNo) g_inputUpdate(g_inputs[i].self, nullptr);
     }
+    --g_inLatch;
 }
 
 // ---- battle step ---------------------------------------------------------------
@@ -168,6 +174,7 @@ void BattleAdvanceInputs() { AdvanceInputs(); }
 
 void* BattleCurrent() { return InBattle() ? g_battle : nullptr; }
 bool BattleInStep() { return g_inStep; }
+bool BattleInLatch() { return g_inLatch > 0; }
 unsigned BattleFrameCount() { return g_battleFrames; }
 void BattleSetFrameCount(unsigned n) { g_battleFrames = n; }
 

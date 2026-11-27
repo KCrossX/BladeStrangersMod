@@ -92,6 +92,17 @@ struct Keep {
 Keep* g_keep = nullptr;
 int g_numKeep = 0, g_capKeep = 0, g_numStrong = 0;
 
+// Live state of each lock candidate, captured at every load (sized at scan time:
+// loads run with other threads suspended and must not allocate).
+struct LiveLock {
+    LONG lockCount, recursion;
+    HANDLE owner;
+};
+LiveLock* g_liveLocks = nullptr;
+int g_liveLocksN = 0;
+int g_locksFreedAtLastLoad = 0;
+unsigned g_locksFreedTotal = 0;
+
 void AddKeep(BYTE* p, size_t n, bool strong, bool always = false) {
     if (g_numKeep == g_capKeep) {
         g_capKeep = g_capKeep ? g_capKeep * 2 : 256;
@@ -470,12 +481,17 @@ void SuspendOthers() {
         cur = next;
         DWORD tid = GetThreadId(next);
         if (g_numTids < 512) g_tids[g_numTids++] = tid;
-        if (tid == me || g_numSuspended >= 512) continue;
+        if (tid == me || Snap2IsHelperThread(tid) || g_numSuspended >= 512) continue;
         if (SuspendThread(next) == (DWORD)-1) continue;
+        g_suspended[g_numSuspended++] = next;
+    }
+    // SuspendThread only requests the stop; GetThreadContext waits until the
+    // thread has really stopped. All requests go out first so the waits
+    // overlap (it used to wait after each thread: ~2 ms for ~24 threads).
+    for (int i = 0; i < g_numSuspended; ++i) {
         CONTEXT c = {};
         c.ContextFlags = CONTEXT_CONTROL;
-        GetThreadContext(next, &c);  // waits until it has really stopped
-        g_suspended[g_numSuspended++] = next;
+        GetThreadContext(g_suspended[i], &c);
     }
 }
 
@@ -486,7 +502,7 @@ void SuspendOthersToolhelp() {
     THREADENTRY32 te = {sizeof(te)};
     DWORD pid = GetCurrentProcessId(), me = GetCurrentThreadId();
     for (BOOL ok = Thread32First(snap, &te); ok && g_numSuspended < 512; ok = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID != pid || te.th32ThreadID == me) continue;
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == me || Snap2IsHelperThread(te.th32ThreadID)) continue;
         HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
         if (!t) continue;
         if (SuspendThread(t) == (DWORD)-1) {
@@ -554,9 +570,40 @@ void CopySnap2(bool toSnapshot) {
         memcpy(g_kept[nk].bytes, kp.p, kp.n);
         ++nk;
     }
+    // Lock state of every lock candidate before the restore (see below).
+    bool haveLive = g_liveLocks && g_liveLocksN >= g_numKeep;
+    if (haveLive) {
+        for (int k = 0; k < g_numKeep; ++k) {
+            auto cs = reinterpret_cast<const RTL_CRITICAL_SECTION*>(g_keep[k].p);
+            g_liveLocks[k] = {cs->LockCount, cs->RecursionCount, cs->OwningThread};
+        }
+    }
     Snap2Load(g_loadBack);
     for (int k = 0; k < nk; ++k) memcpy(g_kept[k].p, g_kept[k].bytes, g_kept[k].n);
     g_keptAtLastLoad = nk;
+    // A lock that is free now must stay free. Saves no longer pause other
+    // threads, so a save can capture a lock while another thread holds it;
+    // restoring that "held" state left the game waiting on a lock nobody
+    // would release (freeze in EnterCriticalSection at 0x09157B). Only the
+    // three state fields are written back, and only when the live lock was
+    // exactly free (-1 / 0 / no owner) - list nodes that merely look like
+    // locks almost never have that pattern.
+    if (haveLive) {
+        int unstuck = 0;
+        for (int k = 0; k < g_numKeep; ++k) {
+            if (g_keep[k].n != sizeof(CRITICAL_SECTION)) continue;
+            const LiveLock& l = g_liveLocks[k];
+            if (l.lockCount != -1 || l.recursion != 0 || l.owner != nullptr) continue;  // not free live
+            auto cs = reinterpret_cast<RTL_CRITICAL_SECTION*>(g_keep[k].p);
+            if (cs->LockCount == -1 && cs->RecursionCount == 0 && cs->OwningThread == nullptr) continue;
+            cs->LockCount = -1;
+            cs->RecursionCount = 0;
+            cs->OwningThread = nullptr;
+            ++unstuck;
+        }
+        g_locksFreedAtLastLoad = unstuck;
+        g_locksFreedTotal += unstuck;
+    }
 }
 
 // Copies with the allocator locks of all included heaps held (so no other
@@ -679,6 +726,13 @@ bool RefreshLocks(void* battle) {
     void* queues[8];
     int nq = DeterminismInputQueues(queues, 8);
     for (int i = 0; i < nq; ++i) AddKeep(static_cast<BYTE*>(queues[i]), kInputQueueBytes, false, true);
+    if (g_liveLocksN < g_numKeep) {
+        if (g_liveLocks) VirtualFree(g_liveLocks, 0, MEM_RELEASE);
+        g_liveLocksN = g_numKeep + 256;
+        g_liveLocks = static_cast<LiveLock*>(
+            VirtualAlloc(nullptr, g_liveLocksN * sizeof(LiveLock), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!g_liveLocks) g_liveLocksN = 0;
+    }
     return true;
 }
 
@@ -703,6 +757,7 @@ void SaveStateConfigure(const wchar_t* iniPath) {
     g_suspendOnSave = GetPrivateProfileIntW(L"savestate", L"suspend_on_save", 0, iniPath) != 0;
     Log("savestate: configured heaps = %s (+ .data), incremental saves %s other threads", ids,
         g_suspendOnSave ? "suspend" : "do not suspend");
+    Snap2Init(GetPrivateProfileIntW(L"savestate", L"parallel_query", 1, iniPath) != 0);
 }
 
 // ---- ring API for rollback ---------------------------------------------------------------
@@ -717,6 +772,10 @@ double Since(LARGE_INTEGER& t) {
 }  // namespace
 
 void SaveStateLogCopyBreakdown() {
+    if (g_locksFreedTotal) {
+        Log("  loads so far freed %u locks that were held in the save but free at load time", g_locksFreedTotal);
+        g_locksFreedTotal = 0;
+    }
     if (!g_cpProfN) return;
     double n = g_cpProfN;
     Log("  copy+suspend per save: locks %.2f, thread list %.2f, suspend %.2f (%.1f threads), snap2 copy %.2f, "
@@ -930,8 +989,9 @@ bool SaveStateLoad() {
     BufBackupOnLoad();
     GlStateRestore();   // last: the texture restore above rebinds textures
     BattleSetFrameCount(g_state.battleFrame);
-    Log("savestate: LOADED battle frame %u (was at %u) in %.1f ms, %d locks kept live, %d sounds stopped",
-        g_state.battleFrame, from, MsSince(t), g_keptAtLastLoad, sounds);
+    Log("savestate: LOADED battle frame %u (was at %u) in %.1f ms, %d locks kept live, %d locks freed (held in the "
+        "save, free now), %d sounds stopped",
+        g_state.battleFrame, from, MsSince(t), g_keptAtLastLoad, g_locksFreedAtLastLoad, sounds);
     if (g_useSnap2) {
         Snap2Stats s = Snap2LastStats();
         Log("savestate: snap2 load: %u pages, %u KB copied in %.2f ms", s.dirtyPages, s.bytes / 1024, s.ms);

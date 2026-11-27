@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "allocprof.h"
 #include "arena.h"
 #include "log.h"
 
@@ -61,13 +62,14 @@ struct Region {
     size_t usedEnd;    // arenas: heap high-water mark, in pages (Snap2SetUsedEnd)
     bool fullOnly;     // a safety check found writes outside the split query
     uint32_t* mark;    // per page, during a load only: where its restored content comes from
+    ULONG_PTR* wbuf;   // arenas: this region's own write-watch results (queries run in parallel)
+    size_t wn;         // entries in wbuf from the last query
+    uint8_t* stepBit;  // outside-write diagnostic: page written by the last battle step
 };
 Region g_regions[10];
 int g_numRegions = 0;
 bool g_baseline = false;
 
-ULONG_PTR* g_watchBuf = nullptr;
-size_t g_watchCap = 0;
 
 // ---- log ring -------------------------------------------------------------------------------
 struct LogPage {
@@ -119,7 +121,14 @@ struct RegionProf {
 };
 RegionProf g_prof[kProfRegions];
 unsigned g_profSaves = 0;
+double g_profQueryMs = 0;  // wall time of all arena queries per save (parallel)
 unsigned g_saveCounter = 1;  // first full check after 120 saves
+// Load phases, summed until Snap2ProfileLog: write-watch query (arenas),
+// .data/frame compare, plan (marks from logs), restore copies, drop+shift
+// logs, write-watch reset.
+double g_ldPh[6];
+unsigned g_ldN = 0;
+double g_ldLogPages = 0, g_ldTouched = 0, g_ldResetMB = 0;
 
 double MsSince(const LARGE_INTEGER& a) {
     LARGE_INTEGER b;
@@ -160,6 +169,11 @@ void AddRegion(unsigned char* base, size_t size, bool ww) {
     r.mark = static_cast<uint32_t*>(malloc(r.pages * sizeof(uint32_t)));
     for (size_t i = 0; i < r.pages; ++i) r.mark[i] = kUnset;
     r.usedEnd = 0;
+    r.wn = 0;
+    r.stepBit = nullptr;
+    r.wbuf = ww ? static_cast<ULONG_PTR*>(
+                      VirtualAlloc(nullptr, r.pages * sizeof(ULONG_PTR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))
+                : nullptr;
     r.slot =static_cast<uint32_t*>(malloc(r.pages * sizeof(uint32_t)));
     for (size_t i = 0; i < r.pages; ++i) r.slot[i] = kNoSlot;
 }
@@ -223,20 +237,133 @@ size_t QueriedPages(const Region& r) { return SplitQuery(r) ? BottomEnd(r) + (r.
 
 // Pages written since the last reset, for a write-watch region. full = whole
 // region (baseline and the periodic safety check).
+// Results go to r.wbuf / r.wn.
 size_t DirtyPages(Region& r, bool reset, bool full = false) {
-    if (full || !SplitQuery(r)) return QueryRange(r.base, r.size, g_watchBuf, g_watchCap, reset);
-    size_t lo = BottomEnd(r), hi = TopStart(r);
-    size_t n = QueryRange(r.base, lo * kPage, g_watchBuf, g_watchCap, reset);
-    n += QueryRange(r.base + hi * kPage, r.size - hi * kPage, g_watchBuf + n, g_watchCap - n, reset);
+    size_t n;
+    if (full || !SplitQuery(r)) {
+        n = QueryRange(r.base, r.size, r.wbuf, r.pages, reset);
+    } else {
+        size_t lo = BottomEnd(r), hi = TopStart(r);
+        n = QueryRange(r.base, lo * kPage, r.wbuf, r.pages, reset);
+        n += QueryRange(r.base + hi * kPage, r.size - hi * kPage, r.wbuf + n, r.pages - n, reset);
+    }
+    r.wn = n;
     return n;
+}
+
+// ---- parallel queries -------------------------------------------------------------------
+// The write-watch query is ~1 ms per save (cost scales with the range) and runs
+// 9 times per 7-frame rollback. Each arena is queried on its own helper thread.
+// Helpers are created at startup (creating threads while others are suspended
+// could deadlock on the loader lock) and are never suspended by savestate.cpp.
+constexpr int kHelpers = 3;
+struct Helper {
+    HANDLE thread, go, done;
+    DWORD tid;
+    void (*job)(Helper&);
+    // query job
+    Region* r;
+    bool reset, full;
+    // restore job: entries [k0, k1) of the load's touched-page list
+    size_t k0, k1;
+    unsigned bytes;
+} g_helpers[kHelpers];
+int g_numHelpers = 0;
+bool g_parallel = true;
+
+DWORD WINAPI HelperMain(void* arg) {
+    Helper& h = *static_cast<Helper*>(arg);
+    for (;;) {
+        WaitForSingleObject(h.go, INFINITE);
+        h.job(h);
+        SetEvent(h.done);
+    }
+}
+
+void QueryJob(Helper& h) { DirtyPages(*h.r, h.reset, h.full); }
+
+// Queries every arena (results in each region's wbuf/wn), in parallel when
+// helpers exist. `fullAll` = whole-range query for all of them.
+void QueryArenas(bool reset, bool fullAll) {
+    Region* arenas[10];
+    int na = 0;
+    for (int ri = 0; ri < g_numRegions; ++ri)
+        if (g_regions[ri].writeWatch) arenas[na++] = &g_regions[ri];
+    int used = 0;
+    if (g_parallel) {
+        // First arena on this thread, the others on helpers.
+        for (int i = 1; i < na && used < g_numHelpers; ++i, ++used) {
+            Helper& h = g_helpers[used];
+            h.job = &QueryJob;
+            h.r = arenas[i];
+            h.reset = reset;
+            h.full = fullAll;
+            SetEvent(h.go);
+        }
+    }
+    if (na) DirtyPages(*arenas[0], reset, fullAll);
+    for (int i = used + 1; i < na; ++i) DirtyPages(*arenas[i], reset, fullAll);  // no helper left
+    for (int i = 0; i < used; ++i) WaitForSingleObject(g_helpers[i].done, INFINITE);
 }
 
 // Records page p of region ri as changed: optionally log its shadow content
 // (the "before" image, needed only when older saves stay reachable), then
 // refresh the shadow from live memory.
+// ---- outside-the-step write diagnostic ----------------------------------------------------
+// During the F12 test: pages a save finds changed that the preceding battle
+// step did NOT write were written between frames (render, input, tasks, other
+// threads). A rollback undoes those writes and only replays steps, so any of
+// them that the step later reads makes re-simulation diverge.
+bool g_outsideDiag = false;   // the next save compares against the last step's pages
+bool g_stepMarked = false;    // stepBit holds a live step's pages
+struct OutsideHit {
+    uint32_t key;             // region << 24 | page (0 = empty)
+    unsigned frames;          // saves that found it written outside the step
+    uint16_t firstOff, lastOff;
+    unsigned diffBytes;       // bytes that differed, summed
+    uint32_t addr;            // first changed byte (kept: the regions are gone when a fight ends)
+    uint8_t kind;             // 0 arena, 1 .data, 2 stack frame
+};
+constexpr int kOutsideHits = 4096;
+OutsideHit g_outsideHits[kOutsideHits];
+LogPage* g_stepList = nullptr;  // pages set in stepBit (to clear them)
+size_t g_stepListN = 0, g_stepListCap = 0;
+
+void NoteOutside(int ri, size_t p, const unsigned char* oldPage, const unsigned char* live, size_t n) {
+    size_t first = n, last = 0, diff = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char o = oldPage ? oldPage[i] : 0;
+        if (o != live[i]) {
+            if (first == n) first = i;
+            last = i;
+            ++diff;
+        }
+    }
+    if (!diff) return;
+    uint32_t key = ((uint32_t)ri << 24) | (uint32_t)p;
+    uint32_t h = (key * 2654435761u) % kOutsideHits;
+    for (int probe = 0; probe < 64; ++probe, h = (h + 1) % kOutsideHits) {
+        OutsideHit& e = g_outsideHits[h];
+        if (e.key == key || !e.key) {
+            if (!e.key) {
+                e.key = key;
+                e.firstOff = (uint16_t)first;
+                e.addr = (uint32_t)(reinterpret_cast<uintptr_t>(live) + first);
+                e.kind = (uint8_t)(g_regions[ri].writeWatch ? 0 : ri == g_numRegions - 2 ? 1 : 2);
+            }
+            ++e.frames;
+            e.lastOff = (uint16_t)last;
+            e.diffBytes += (unsigned)diff;
+            return;
+        }
+    }
+}
+
 bool CommitPage(int ri, size_t p, LogEntry* log, unsigned* bytes) {
     Region& r = g_regions[ri];
     size_t n = PageBytes(r, p);
+    if (g_outsideDiag && g_stepMarked && r.stepBit && !r.stepBit[p])
+        NoteOutside(ri, p, r.slot[p] != kNoSlot ? g_shadowPool.Get(r.slot[p]) : nullptr, r.base + p * kPage, n);
     uint32_t before = kNoSlot;
     if (r.slot[p] != kNoSlot) {
         if (log) {
@@ -263,6 +390,100 @@ void RevertPage(Region& r, size_t p, unsigned* bytes) {
 
 }  // namespace
 
+void Snap2DiagStepEnd() {
+    if (!g_baseline) return;
+    size_t total = 0;
+    for (int ri = 0; ri < g_numRegions; ++ri) total += g_regions[ri].pages;
+    if (g_stepListCap < total) {
+        if (g_stepList) VirtualFree(g_stepList, 0, MEM_RELEASE);
+        g_stepList = static_cast<LogPage*>(
+            VirtualAlloc(nullptr, total * sizeof(LogPage), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        g_stepListCap = g_stepList ? total : 0;
+        if (!g_stepList) return;
+    }
+    // Clear marks left from a step whose save never came (e.g. a rollback).
+    for (size_t k = 0; k < g_stepListN; ++k) g_regions[g_stepList[k].region].stepBit[g_stepList[k].page] = 0;
+    g_stepListN = 0;
+    auto mark = [](int ri, size_t p) {
+        Region& r = g_regions[ri];
+        if (r.stepBit[p] || g_stepListN >= g_stepListCap) return;
+        r.stepBit[p] = 1;
+        g_stepList[g_stepListN++] = {(uint16_t)ri, (uint32_t)p, 0};
+    };
+    for (int ri = 0; ri < g_numRegions; ++ri) {
+        Region& r = g_regions[ri];
+        if (!r.stepBit) {
+            r.stepBit = static_cast<uint8_t*>(VirtualAlloc(nullptr, r.pages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!r.stepBit) return;
+        }
+    }
+    QueryArenas(false, true);  // whole arenas, no reset: everything the step wrote
+    for (int ri = 0; ri < g_numRegions; ++ri) {
+        Region& r = g_regions[ri];
+        if (r.writeWatch) {
+            for (size_t k = 0; k < r.wn; ++k) {
+                size_t p = (reinterpret_cast<unsigned char*>(r.wbuf[k]) - r.base) / kPage;
+                if (p < r.pages) mark(ri, p);
+            }
+        } else {
+            for (size_t p = 0; p < r.pages; ++p)
+                if (memcmp(r.base + p * kPage, g_shadowPool.Get(r.slot[p]), PageBytes(r, p)) != 0) mark(ri, p);
+        }
+    }
+    g_stepMarked = true;
+    g_outsideDiag = true;
+}
+
+void Snap2DiagReport(int top) {
+    uintptr_t gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    int shown = 0, used = 0;
+    for (const OutsideHit& e : g_outsideHits) used += e.key != 0;
+    Log("snap2: pages written between frames (outside the battle step), %d distinct; most frequent first:", used);
+    bool done[kOutsideHits] = {};
+    for (; shown < top; ++shown) {
+        int best = -1;
+        for (int i = 0; i < kOutsideHits; ++i)
+            if (g_outsideHits[i].key && !done[i] && (best < 0 || g_outsideHits[i].frames > g_outsideHits[best].frames))
+                best = i;
+        if (best < 0) break;
+        done[best] = true;
+        const OutsideHit& e = g_outsideHits[best];
+        int ri = (int)(e.key >> 24);
+        size_t p = e.key & 0xFFFFFF;
+        uintptr_t addr = e.addr;
+        const char* kind = e.kind == 0 ? "arena" : e.kind == 1 ? ".data" : "frame";
+        char desc[256] = "";
+        if (e.kind == 1) wsprintfA(desc, "game.exe+0x%06X", (unsigned)(addr - gameBase));
+        else if (e.kind == 2) lstrcpynA(desc, "startup stack frame", sizeof(desc));
+        else if (!AllocProfDescribe(addr, desc, sizeof(desc))) lstrcpynA(desc, "-", sizeof(desc));
+        Log("  %5u frames  %s %d page %u bytes +0x%03X..+0x%03X (%u bytes changed in all)  %08X  %s", e.frames, kind, ri,
+            (unsigned)p, e.firstOff, e.lastOff, e.diffBytes, (unsigned)addr, desc);
+    }
+}
+
+void Snap2DiagReset() { memset(g_outsideHits, 0, sizeof(g_outsideHits)); }
+
+void Snap2Init(bool parallel) {
+    g_parallel = parallel;
+    if (!parallel || g_numHelpers) return;
+    for (int i = 0; i < kHelpers; ++i) {
+        Helper& h = g_helpers[i];
+        h.go = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        h.done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        h.thread = CreateThread(nullptr, 64 * 1024, HelperMain, &h, 0, &h.tid);
+        if (!h.go || !h.done || !h.thread) break;
+        SetThreadPriority(h.thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        ++g_numHelpers;
+    }
+    Log("snap2: %d write-watch helper threads", g_numHelpers);
+}
+
+bool Snap2IsHelperThread(DWORD tid) {
+    for (int i = 0; i < g_numHelpers; ++i)
+        if (g_helpers[i].tid == tid) return true;
+    return false;
+}
+
 void Snap2ProfileLog() {
     if (!g_profSaves) return;
     double n = g_profSaves;
@@ -284,8 +505,21 @@ void Snap2ProfileLog() {
                 pr.checks, pr.outside, pr.outside ? " - LIMIT TOO LOW, region now queried in full" : "",
                 pr.firstOutside, pr.limitPages);
     }
+    Log("  snap2 save: all arena write-watch queries %.2f ms wall time (%s, %d helper threads)", g_profQueryMs / n,
+        g_parallel && g_numHelpers ? "parallel" : "one after another", g_numHelpers);
     memset(g_prof, 0, sizeof(g_prof));
     g_profSaves = 0;
+    g_profQueryMs = 0;
+    if (g_ldN) {
+        double m = g_ldN;
+        Log("  snap2 load phases (%u loads): query %.2f, .data/frame compare %.2f, plan %.2f (%.0f log pages), "
+            "restore %.2f (%.0f pages), drop logs %.2f, reset %.2f ms (%.0f MB span)",
+            g_ldN, g_ldPh[0] / m, g_ldPh[1] / m, g_ldPh[2] / m, g_ldLogPages / m, g_ldPh[3] / m, g_ldTouched / m,
+            g_ldPh[4] / m, g_ldPh[5] / m, g_ldResetMB / m);
+        memset(g_ldPh, 0, sizeof(g_ldPh));
+        g_ldN = 0;
+        g_ldLogPages = g_ldTouched = g_ldResetMB = 0;
+    }
 }
 
 void Snap2SetUsedEnd(const void* inRegion, const void* usedEnd) {
@@ -345,6 +579,10 @@ void Snap2Drop() {
         free(g_log[i].pages);
         g_log[i] = LogEntry();
     }
+    // The outside-write diagnostic's page list points into these regions.
+    g_stepListN = 0;
+    g_stepMarked = false;
+    g_outsideDiag = false;
     for (int i = 0; i < g_numRegions; ++i) {
         // Remember which arena pages this snapshot knew to be written: the
         // write-watch bits were reset by it, so the next baseline can't see them.
@@ -355,6 +593,10 @@ void Snap2Drop() {
         }
         free(g_regions[i].slot);
         free(g_regions[i].mark);
+        if (g_regions[i].wbuf) VirtualFree(g_regions[i].wbuf, 0, MEM_RELEASE);
+        g_regions[i].wbuf = nullptr;
+        if (g_regions[i].stepBit) VirtualFree(g_regions[i].stepBit, 0, MEM_RELEASE);
+        g_regions[i].stepBit = nullptr;
     }
     g_numRegions = 0;
     g_shadowPool.Free();
@@ -385,27 +627,26 @@ bool Snap2Baseline(unsigned char* data, size_t dataSize, unsigned char* frame, s
     AddRegion(data, dataSize, false);
     AddRegion(frame, frameSize, false);
 
-    size_t maxPages = 0, totalPages = 0;
-    for (int i = 0; i < g_numRegions; ++i) {
-        maxPages = g_regions[i].pages > maxPages ? g_regions[i].pages : maxPages;
-        totalPages += g_regions[i].pages;
-    }
+    size_t totalPages = 0;
+    for (int i = 0; i < g_numRegions; ++i) totalPages += g_regions[i].pages;
     if (g_touched.cap < totalPages) {
         if (g_touched.pages) VirtualFree(g_touched.pages, 0, MEM_RELEASE);
         g_touched.pages = static_cast<LogPage*>(
             VirtualAlloc(nullptr, totalPages * sizeof(LogPage), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         g_touched.cap = g_touched.pages ? totalPages : 0;
     }
-    if (g_watchCap < maxPages) {
-        free(g_watchBuf);
-        g_watchCap = maxPages;
-        g_watchBuf = static_cast<ULONG_PTR*>(malloc(g_watchCap * sizeof(ULONG_PTR)));
+    for (int i = 0; i < g_numRegions; ++i) {
+        if (g_regions[i].writeWatch && !g_regions[i].wbuf) {
+            Log("snap2: no memory for write-watch results - baseline aborted");
+            return false;
+        }
     }
 
     unsigned bytes = 0, pages = 0;
     for (int ri = 0; ri < g_numRegions; ++ri) {
         Region& r = g_regions[ri];
         if (r.writeWatch) {
+            const ULONG_PTR* wb = r.wbuf;
             // Pages written since the last reset, plus every page an earlier
             // snapshot knew was written (see Ever).
             size_t n = DirtyPages(r, true, true);
@@ -415,7 +656,7 @@ bool Snap2Baseline(unsigned char* data, size_t dataSize, unsigned char* frame, s
                 return false;
             }
             for (size_t k = 0; k < n; ++k) {
-                size_t p = (reinterpret_cast<unsigned char*>(g_watchBuf[k]) - r.base) / kPage;
+                size_t p = (reinterpret_cast<unsigned char*>(wb[k]) - r.base) / kPage;
                 if (p < r.pages) ever[p] = 1;
             }
             for (size_t p = 0; p < r.pages; ++p) {
@@ -472,22 +713,29 @@ void Snap2Save(int ring) {
         logs = 0;
     }
     unsigned bytes = 0, pages = 0;
+    // Every 120th save queries each whole arena, to check nothing is written
+    // outside the limited range (such pages are still committed here, but
+    // would have been missed by earlier saves).
+    bool check = g_saveCounter % 120 == 0;
+    {
+        LARGE_INTEGER q0, q1;
+        QueryPerformanceCounter(&q0);
+        QueryArenas(true, check);
+        QueryPerformanceCounter(&q1);
+        g_profQueryMs += 1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_freq.QuadPart);
+    }
     for (int ri = 0; ri < g_numRegions; ++ri) {
         Region& r = g_regions[ri];
         LARGE_INTEGER a, b, c;
         QueryPerformanceCounter(&a);
         unsigned regionPages = 0;
         if (r.writeWatch) {
-            // Every 120th save queries the whole arena, to check nothing is
-            // written outside the limited range (such pages are still committed
-            // here, but would have been missed by earlier saves).
-            bool check = g_saveCounter % 120 == 0;
             bool split = SplitQuery(r);
             size_t lim = BottomEnd(r), top = TopStart(r);
-            size_t n = DirtyPages(r, true, check);
+            size_t n = r.wn;
             QueryPerformanceCounter(&b);
             for (size_t k = 0; k < n; ++k) {
-                size_t p = (reinterpret_cast<unsigned char*>(g_watchBuf[k]) - r.base) / kPage;
+                size_t p = (reinterpret_cast<unsigned char*>(r.wbuf[k]) - r.base) / kPage;
                 if (check && split && p >= lim && p < top && ri < kProfRegions) {
                     ++g_prof[ri].outside;
                     if (!g_prof[ri].firstOutside) g_prof[ri].firstOutside = (unsigned)p;
@@ -516,9 +764,42 @@ void Snap2Save(int ring) {
     }
     ++g_profSaves;
     ++g_saveCounter;
+    // Outside-write diagnostic: the step's page marks are used up by this save.
+    if (g_stepMarked) {
+        for (size_t k = 0; k < g_stepListN; ++k) g_regions[g_stepList[k].region].stepBit[g_stepList[k].page] = 0;
+        g_stepListN = 0;
+        g_stepMarked = false;
+    }
+    g_outsideDiag = false;
     g_saves = logs + 1;
     g_stats = {pages, bytes, MsSince(t), (unsigned)(g_shadowPool.used * kPage >> 20)};
 }
+
+namespace {
+// Restores entries [k0, k1) of the touched-page list to their marked source.
+unsigned RestoreTouched(size_t k0, size_t k1) {
+    unsigned bytes = 0;
+    for (size_t k = k0; k < k1; ++k) {
+        const LogPage& tp = g_touched.pages[k];
+        Region& r = g_regions[tp.region];
+        size_t p = tp.page;
+        uint32_t src = r.mark[p];
+        r.mark[p] = kUnset;
+        size_t n = PageBytes(r, p);
+        if (src == kFromShadow) {
+            RevertPage(r, p, &bytes);
+        } else {
+            unsigned char* shadow = g_shadowPool.Get(r.slot[p]);
+            if (src == kNoSlot) memset(shadow, 0, n);
+            else memcpy(shadow, g_logPool.Get(src), n);
+            memcpy(r.base + p * kPage, shadow, n);
+            bytes += (unsigned)n * 2;
+        }
+    }
+    return bytes;
+}
+void RestoreJob(Helper& h) { h.bytes = RestoreTouched(h.k0, h.k1); }
+}  // namespace
 
 bool Snap2Load(int back) {
     if (!g_baseline || back < 0 || back >= g_saves || !g_touched.cap) return false;
@@ -543,51 +824,70 @@ bool Snap2Load(int back) {
     g_touched.n = 0;
     auto note = [&](int ri, size_t p, uint32_t src) {
         Region& r = g_regions[ri];
-        if (r.mark[p] == kUnset) g_touched.Add({(uint16_t)ri, (uint32_t)p, 0});
+        if (r.mark[p] == kUnset) {
+            g_touched.Add({(uint16_t)ri, (uint32_t)p, 0});
+            touch(ri, p);
+        }
         r.mark[p] = src;
     };
+    LARGE_INTEGER lp0, lp1;
+    QueryPerformanceCounter(&lp0);
+    double ph[6] = {};
+    auto lap = [&](int i) {
+        QueryPerformanceCounter(&lp1);
+        ph[i] += 1000.0 * double(lp1.QuadPart - lp0.QuadPart) / double(g_freq.QuadPart);
+        lp0 = lp1;
+    };
     // 1. Pages written since the latest save.
+    QueryArenas(false, false);
     for (int ri = 0; ri < g_numRegions; ++ri) {
         Region& r = g_regions[ri];
         if (r.writeWatch) {
-            size_t n = DirtyPages(r, false);
+            size_t n = r.wn;
             for (size_t k = 0; k < n; ++k) {
-                size_t p = (reinterpret_cast<unsigned char*>(g_watchBuf[k]) - r.base) / kPage;
+                size_t p = (reinterpret_cast<unsigned char*>(r.wbuf[k]) - r.base) / kPage;
                 if (p < r.pages) note(ri, p, kFromShadow);
             }
+            lap(0);
         } else {
             for (size_t p = 0; p < r.pages; ++p) {
                 if (memcmp(r.base + p * kPage, g_shadowPool.Get(r.slot[p]), PageBytes(r, p)) == 0) continue;
                 note(ri, p, kFromShadow);
             }
+            lap(1);
         }
     }
+    unsigned logPages = 0;
     // 2. Pages in the logs being undone, newest log first: older logs overwrite
     //    the mark, so the oldest before-image wins.
     for (int i = 0; i < back; ++i) {
         const LogEntry& e = g_log[i];
         for (int k = 0; k < e.n; ++k) note(e.pages[k].region, e.pages[k].page, e.pages[k].before);
+        logPages += (unsigned)e.n;
     }
-    // 3. Restore each touched page once (and the shadow, for logged pages).
-    for (size_t k = 0; k < g_touched.n; ++k) {
-        const LogPage& tp = g_touched.pages[k];
-        Region& r = g_regions[tp.region];
-        size_t p = tp.page;
-        uint32_t src = r.mark[p];
-        r.mark[p] = kUnset;
-        size_t n = PageBytes(r, p);
-        if (src == kFromShadow) {
-            RevertPage(r, p, &bytes);
-        } else {
-            unsigned char* shadow = g_shadowPool.Get(r.slot[p]);
-            if (src == kNoSlot) memset(shadow, 0, n);
-            else memcpy(shadow, g_logPool.Get(src), n);
-            memcpy(r.base + p * kPage, shadow, n);
-            bytes += (unsigned)n * 2;
+    lap(2);
+    // 3. Restore each touched page once (and the shadow, for logged pages),
+    //    split across this thread and the helpers (every page is distinct).
+    {
+        size_t total = g_touched.n;
+        int parts = 1;
+        if (g_parallel && g_numHelpers && total >= 256) parts = 1 + g_numHelpers;
+        size_t per = (total + parts - 1) / parts;
+        for (int i = 1; i < parts; ++i) {
+            Helper& h = g_helpers[i - 1];
+            h.job = &RestoreJob;
+            h.k0 = per * i < total ? per * i : total;
+            h.k1 = per * (i + 1) < total ? per * (i + 1) : total;
+            SetEvent(h.go);
         }
-        touch(tp.region, p);
-        ++pages;
+        bytes += RestoreTouched(0, per < total ? per : total);
+        for (int i = 1; i < parts; ++i) {
+            WaitForSingleObject(g_helpers[i - 1].done, INFINITE);
+            bytes += g_helpers[i - 1].bytes;
+        }
+        pages = (unsigned)total;
     }
+    lap(3);
     for (int i = 0; i < back; ++i) DropLog(g_log[i]);
     // Shift the remaining logs so the restored save is the latest again.
     if (back > 0) {
@@ -599,13 +899,23 @@ bool Snap2Load(int back) {
         }
         g_saves -= back;
     }
+    lap(4);
     // 3. Our own restore writes counted as "dirty": clear the tracking.
     // Only the span this load wrote needs it (see DirtyPages).
+    size_t resetPages = 0;
     for (int ri = 0; ri < g_numRegions; ++ri) {
         Region& r = g_regions[ri];
-        if (r.writeWatch && touchHi[ri] > touchLo[ri])
+        if (r.writeWatch && touchHi[ri] > touchLo[ri]) {
             ResetWriteWatch(r.base + touchLo[ri] * kPage, (touchHi[ri] - touchLo[ri]) * kPage);
+            resetPages += touchHi[ri] - touchLo[ri];
+        }
     }
+    lap(5);
+    for (int i = 0; i < 6; ++i) g_ldPh[i] += ph[i];
+    ++g_ldN;
+    g_ldLogPages += logPages;
+    g_ldTouched += (double)g_touched.n;
+    g_ldResetMB += double(resetPages * kPage) / (1024.0 * 1024.0);
     g_stats = {pages, bytes, MsSince(t), (unsigned)(g_shadowPool.used * kPage >> 20)};
     return true;
 }

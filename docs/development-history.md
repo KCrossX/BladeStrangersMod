@@ -2,8 +2,8 @@
 
 Status as of 2026-11-27: **savestates (F1/F2) work in training mode, the
 fight simulation is verified deterministic (Phase 4), and a rollback stress
-test (F12) runs at 1.8 ms per save and ~16 ms per 7-frame rollback (Phase 5,
-in progress).**
+test (F12) runs desync-free (0 in 861 rollbacks) at ~1.5 ms per save and
+~16 ms per 7-frame rollback (Phase 5, in progress).**
 
 This document is the narrative: what was built, what we learned about the game,
 what went wrong and why. Raw addresses, struct offsets and tables live in
@@ -183,10 +183,25 @@ system, GPU objects and GL state.
     first save of a session until the user tested F1/F2 first. The mod now
     keeps its own per-session list of written pages. With that fixed, unpaused
     saves were retested and are fine: **1.8 ms per save, ~16 ms per rollback**.
-  - A rare desync remains unexplained: in one long run, 2 of 156 rollbacks
-    made one extra RNG call per frame in a character's update (`LCharacter`
-    vfunc 9) from some frame on. It hasn't recurred since; the test now dumps
-    the calling objects when it does.
+  - Loads got the same helper threads as the queries (page restores split 4
+    ways) and pause all threads before waiting for any: 4–6 ms.
+  - **A freeze:** with saves no longer pausing threads, one caught a lock
+    while another thread held it, and a rollback restored it as "held". The
+    game waited on it forever. Loads now put any lock that was free back to
+    free.
+  - **The rare desync (about 1 rollback in 150).** It took a long chain of
+    diagnostics, each ruling something out: input recording (fine), clock
+    reads (none that matter), training mode (it happens in Versus too). The
+    user asked for the test to start by itself in every fight, which made
+    collecting evidence easy. The trail: a character's **afterimage** (motion
+    trail) draws a random number from the fight's generator when its jitter
+    fields are non-zero, and those fields are zeroed **between frames** by
+    `GameApp::v8`, a per-object update that runs after the mode update. Then:
+    the mode update `GameApp::v7` also does work outside the battle step every
+    frame. Rollback had been saving and replaying only the battle step.
+    **The unit of rollback is now the whole frame update (v7 + v8)**: save
+    before v7, and replay latch, v7 and v8 for each re-simulated frame. Result:
+    **0 desyncs in 861 rollbacks** over 7 fights.
 
 ### Side quest — sluggish controls
 The user felt the character was sluggish. Measurement showed the game is
@@ -356,7 +371,7 @@ The savestate is dropped automatically when the battle ends.
 | `src/mod/determinism.*`, `clockprobe.*` | F11 determinism test, RNG hooks, clock-read probe |
 | `src/mod/arena.*` | Heap arenas allocated with write-watch |
 | `src/mod/snap2.*` | Incremental dirty-page snapshots with a ring of 8 |
-| `src/mod/rollback.*` | F12 rollback stress test, render-side RNG copy |
+| `src/mod/rollback.*` | F12 rollback stress test (frame unit GameApp v7 + v8), render-side RNG copy, desync diagnostics |
 | `tools/*.ps1` | Proxy generator, RTTI extractor, disassembler, pool scanner, thread snapshot |
 
 **Hotkeys:** F1 save · F2 load · F3 stack log · F4 memory diff · F5 allocation
@@ -368,9 +383,11 @@ request refused (see log).
 
 ## 9. Known limitations
 
-- **Rollback cost:** 1.8 ms per save (was ~200 ms in v1), ~16 ms for a
-  7-frame rollback (about one frame at 60 fps), of which loading is 6–7 ms.
-- A rare desync (2 in 156 rollbacks, one run) is not yet explained.
+- **Rollback cost:** ~1.5–1.8 ms per save (was ~200 ms in v1), ~16 ms for a
+  7-frame rollback (about one frame at 60 fps), of which loading is 4–6 ms.
+  The F12 test's diagnostics add ~1.5 ms per frame while it runs.
+- The rollback test runs in training and local Versus only; nothing is
+  networked yet.
 - The render-side RNG copy is only active during F12; netplay needs it always.
 - Shadow memory for snapshots is ~1.2 GB of address space.
 - The F12 test turns off texture/buffer backups and stops sounds on each save,
@@ -390,8 +407,9 @@ request refused (see log).
 
 1. ~~Phase 4 — determinism test~~ — done; see the timeline.
 2. **Phase 5 — fast savestate** (in progress): dirty-page snapshots done and
-   desync-free under F12 (1.8 ms per save). Remaining: faster loads (6–7 ms),
-   explain the rare desync, keep the render-side RNG copy on outside F12,
-   shrink the 1.2 GB shadow, handle audio/GPU during re-simulation.
+   desync-free under F12 with the whole frame update (GameApp v7 + v8) as the
+   rollback unit. Remaining: audio and GPU state during re-simulation (F12
+   still stops sounds and turns off GPU backups), shrink the 1.2 GB shadow,
+   trim the test's diagnostics.
 3. **Phase 6 — rollback** over the game's existing Steam P2P lobby/transport,
    injecting remote input at `RNetInput`'s latch hook point.

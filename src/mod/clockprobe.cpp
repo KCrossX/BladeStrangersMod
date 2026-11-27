@@ -8,6 +8,7 @@
 #include "hooks.h"
 #include "iat.h"
 #include "log.h"
+#include "rollback.h"
 #include "rva.h"
 
 namespace mod {
@@ -31,6 +32,7 @@ void Note(int api, void* ret) {
     if (!BattleInStep()) return;
     auto a = reinterpret_cast<uintptr_t>(ret);
     uint32_t caller = (uint32_t)((a >= g_base && a < g_base + 0x800000) ? a - g_base : a);
+    if (RollbackActive()) RollbackNoteClock(api, caller);
     EnterCriticalSection(&g_lock);
     int i = 0;
     for (; i < g_numSites; ++i) {

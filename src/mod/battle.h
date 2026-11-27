@@ -21,6 +21,7 @@ int BattleRawStep(void* self);
 void BattleAdvanceInputs();
 // True while the render thread is inside the battle update (one sim step).
 bool BattleInStep();
+bool BattleInLatch();  // inside the input latch (live or replayed)
 // Number of battle steps run in the current battle (sim frame index).
 unsigned BattleFrameCount();
 void BattleSetFrameCount(unsigned n);

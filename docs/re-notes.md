@@ -516,7 +516,7 @@ this because every run rendered identically.
 | Page copy + `.data`/frame compare | 0.6 ms | 0.6 ms | 0.6-1.0 ms |
 | **Total save** | **63 ms** | **4.5 ms** | **1.8 ms** (max ~6) |
 | Load 7 back | 66 ms | 10-12 ms | 6-7 ms (2 ms suspend + 5 ms restore) |
-| Full rollback (load + 7 re-simulated frames + saves) | 520 ms | 38 ms | **~14-20 ms** |
+| Full rollback (load + 7 re-simulated frames + saves) | 520 ms | 38 ms | **~14-20 ms** (later ~16 ms with full-frame replay) |
 
 - **`GetWriteWatch` buffer:** each call had a ~0.75 ms fixed cost. It came from
   the output buffer, sized for every page of the largest arena (~850 KB), not
@@ -564,17 +564,75 @@ this because every run rendered identically.
   from each snapshot's shadow slots on drop), and every baseline copies those
   pages too. A baseline that runs out of shadow memory now aborts instead of
   silently leaving pages out.
-- **Rare desync, unexplained:** in one 9,400-frame run, 2 of 156 rollbacks
-  desynced (5 frames). Each time a re-simulated frame made one extra RNG call
-  at its end, from `0x22F30C` in `LCharacter` vfunc 9 (`0x22F1B0`). That vfunc
-  adds `[+0xA70]` to an accumulator `[+0xA98]`, runs whole ticks, then draws
-  one random number, once per character per frame. One more call from then on
-  means an extra character-type object, or a character updated twice, during
-  re-simulation only. It has not recurred in ~600 rollbacks since. The F12
-  test now dumps both call lists with the caller's object and vtable when
-  call counts differ.
-- **Load is still the largest part of a rollback** (6-7 ms of ~16): ~2 ms
-  suspending threads, ~5 ms restoring ~2,800 pages.
+- **Faster loads:** page restores are split across this thread and 3 helper
+  threads (each page is distinct), and thread suspension issues every
+  `SuspendThread` first and waits (`GetThreadContext`) afterwards. Load
+  ~6.5 ms -> ~4-6 ms (suspend 2.0 -> 1.2 ms; restore ~1/3 faster per page,
+  memory-bound). The same helper threads run the four arenas' write-watch
+  queries in parallel (1.0 -> ~0.75 ms). They are created at startup and never
+  suspended by a savestate.
+- **Freeze: lock restored as held.** With saves not suspending threads, a save
+  can capture a critical section while another thread holds it; a load then
+  restored "held" and the main thread waited forever in `EnterCriticalSection`
+  (at `0x09157B`, lock at `[[0xA1F7C0]+4]+0x130`). Fix: before a load the live
+  state of every lock candidate is noted; any lock that was exactly free
+  (-1 / 0 / no owner) gets those three fields set back to free after the
+  restore. Only those fields are written, so list nodes that look like locks
+  are untouched.
+- **Drawing-side RNG copy in every fight** (`[rollback] render_rng=1`): RNG
+  calls outside the battle step, inside a fight, use the private copy always,
+  not only under F12 (netplay needs it). Menus and character select use the
+  game's generator. One fight: ~100k redirected calls.
+
+### The rare desync: the rollback unit was too small
+
+Symptom: about 1 rollback in 100-240 had a few re-simulated frames whose RNG
+calls differed from the live run, always in the last 1-3 frames of the
+window, with identical RNG state at the frame start, identical inputs and no
+clock reads. Signatures seen: one extra `LCharacter` vfunc 9 call per frame
+(an extra `LEffect` in the update list), an extra projectile
+(`LShot_nic_quo_polar_star`, `LShot_Common02`), a character acting only in
+re-simulation, 4 extra rolls (ranges 10000, 10000, 30, 1) live only.
+
+Ruled out along the way, with diagnostics that stay in the F12 test:
+- **Input:** pops are now recorded up to 64 per frame (none were lost at 16).
+  ~4 extra empty pops per frame come from outside the latch (one per queue,
+  right after the latch empties it, live only) - harmless.
+- **Clock:** inside the step only `QueryPerformanceCounter` at `0x2C9EA9`
+  (~2 per frame, same live and re-simulated) and a few `timeGetTime` reads per
+  fight (audio timestamps, `0x291A2E`, `0x29209E`, `0x29246E`).
+- **Training mode:** happened in Versus vs CPU too.
+
+Found with an `LEffect` ctor/dtor trace (`0x2364A0` / `0x236690`), per-call
+caller objects, and a "pages written between frames" report (pages a save
+finds changed that the preceding step did not write):
+- The extra RNG call came from `LDisplayAfterImage` (character `+0xCE8`): its
+  tick `0x22CAE0` draws a fight random number when jitter floats `+0x23C` and
+  `+0x240` are both non-zero.
+- Those are zeroed by `0x22C240`, which runs ~14 times per frame **between
+  frames**, from **`GameApp::v8` (`0x092400`)**: a per-object update over the
+  object table (vfuncs 1 and 14 of every object) that appUpdate calls after
+  the mode update.
+- appUpdate (`0x2B2830`) per frame: input latch, task pump (`0x340440`,
+  `0x3407C0`), **`GameApp::v7` (`0x091720`, mode update)**, `GameApp::v6`
+  (`0x092340`, only a frame counter at `0x6202A0` for a power-saving
+  `Sleep(2)`), **`GameApp::v8`**, then a callback pump (`[0x9EFD34]`). v7 runs
+  `0x099AB0`, `0x099650`, two objects' vfunc 5 and `0x1979F0` besides the
+  battle step (via `0x091800` -> battle v4).
+
+Fix: **the rollback unit is now GameApp::v7 + v8**, not the battle step. The
+F12 driver hooks v7: save before it, and each re-simulated frame replays the
+recorded latch, then the whole v7 (battle step inside, RNG fingerprint taken
+there), then v8 with the argument the live frame passed (`ret 4`, one float).
+Task pump, callback pump, input pumping and drawing are not replayed.
+Result: **0 mismatches over 861 rollbacks / 6,027 re-simulated frames** in 7
+Versus fights (old rate ~1 per 150 rollbacks: ~0.3% chance by luck).
+A 7-frame rollback is ~16 ms (re-simulating 7 full v7+v8 frames ~11 ms).
+
+Still running in every F12 test (diagnostic cost ~1.5 ms per frame): RNG
+call lists with callers, clock reads per step, input pop counts, `LEffect`
+lifetime, afterimage reset callers, pages written between frames.
+`[rollback] auto_test=1` starts the test 1 s into every fight.
 
 Tools: `tools\threadsnap.ps1` suspends each thread of the running game for a
 moment and prints EIP + call chain (works while the game is frozen).

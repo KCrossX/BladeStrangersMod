@@ -37,6 +37,18 @@ Snap2Stats Snap2LastStats();
 // Logs average per-region save cost (write-watch query vs copy) since the last
 // call, then resets the sums. Must not run while other threads are suspended.
 void Snap2ProfileLog();
+// Starts the helper threads that query the arenas in parallel (call at
+// startup, never while other threads are suspended). parallel=false keeps
+// queries on the calling thread.
+void Snap2Init(bool parallel);
+// Helper threads must never be suspended by a savestate (it waits on them).
+bool Snap2IsHelperThread(unsigned long tid);
+
+// Outside-the-step write diagnostic (F12 test): call right after a live battle
+// step; the next save then records pages written outside the step.
+void Snap2DiagStepEnd();
+void Snap2DiagReset();
+void Snap2DiagReport(int top);
 // Tells snap2 how far into an arena the heap has ever allocated (high-water
 // mark); write-watch queries stop a margin above max(this, baseline extent).
 void Snap2SetUsedEnd(const void* inRegion, const void* usedEnd);

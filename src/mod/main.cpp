@@ -148,6 +148,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     AllocProfInstall();
     DeterminismInstall(ini);
     BattleInstall();  // before probes, so a probe on the same RVA is skipped by MinHook
+    RollbackInstall(ini);
     ProbesInstallFromIni(ini);
 
     Log("hotkeys: F1 = save state, F2 = load state (battle only), F3 = log stacks, F4 = one-frame memory diff, F5 = allocation profile (battle), "
