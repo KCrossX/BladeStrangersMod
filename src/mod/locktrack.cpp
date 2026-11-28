@@ -57,20 +57,28 @@ void Pop(LPCRITICAL_SECTION cs) {
     }
 }
 
+// The record covers the whole time the lock may be taken: pushed before the
+// real Enter, popped after the real Leave. The other order left two gaps - a
+// load that suspended a thread just after it took a lock (not yet recorded)
+// or just before it released one (record already gone) overwrote a lock the
+// thread really held, and its Leave failed with C0000264 (two-game test,
+// job-system worker at 0x1A5D80). A lock counted as held a moment too long
+// is harmless: the load only keeps its live bytes.
 void WINAPI Hook_Enter(LPCRITICAL_SECTION cs) {
-    g_enter(cs);
     Push(cs);
+    g_enter(cs);
 }
 
 BOOL WINAPI Hook_TryEnter(LPCRITICAL_SECTION cs) {
+    Push(cs);
     BOOL r = g_tryEnter(cs);
-    if (r) Push(cs);
+    if (!r) Pop(cs);
     return r;
 }
 
 void WINAPI Hook_Leave(LPCRITICAL_SECTION cs) {
-    Pop(cs);
     g_leave(cs);
+    Pop(cs);
 }
 
 }  // namespace

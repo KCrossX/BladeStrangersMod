@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "allocprof.h"
@@ -15,21 +17,29 @@ namespace {
 constexpr size_t kPage = 4096;
 
 // ---- shadow storage: a simple page pool -------------------------------------------
-// Pages are handed out from 16 MB chunks and never returned until Snap2Drop.
-constexpr size_t kChunkPages = 4096;  // 16 MB
+// Pages are handed out from fixed-size chunks and never returned until
+// Snap2Drop. The game is a 32-bit process: arenas (~1.4 GB) plus the shadow
+// (~1.3 GB) leave little address space, and a 16 MB chunk for the log pool
+// failed in the two-game test (240 MB of logs) - so the log pool takes 2 MB
+// chunks, which still fit into a fragmented address space.
 struct PagePool {
+    size_t chunkPages;
     unsigned char** chunks = nullptr;
     int numChunks = 0, capChunks = 0;
     size_t used = 0;  // pages handed out
-    unsigned char* Get(uint32_t index) { return chunks[index / kChunkPages] + (index % kChunkPages) * kPage; }
+    explicit PagePool(size_t cp) : chunkPages(cp) {}
+    unsigned char* Get(uint32_t index) { return chunks[index / chunkPages] + (index % chunkPages) * kPage; }
     bool Alloc(uint32_t* index) {
-        if (used == size_t(numChunks) * kChunkPages) {
+        if (used == size_t(numChunks) * chunkPages) {
             if (numChunks == capChunks) {
-                capChunks = capChunks ? capChunks * 2 : 64;
-                chunks = static_cast<unsigned char**>(realloc(chunks, capChunks * sizeof(*chunks)));
+                int cap = capChunks ? capChunks * 2 : 64;
+                auto grown = static_cast<unsigned char**>(realloc(chunks, cap * sizeof(*chunks)));
+                if (!grown) return false;
+                chunks = grown;
+                capChunks = cap;
             }
             auto c = static_cast<unsigned char*>(
-                VirtualAlloc(nullptr, kChunkPages * kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                VirtualAlloc(nullptr, chunkPages * kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
             if (!c) return false;
             chunks[numChunks++] = c;
         }
@@ -39,13 +49,28 @@ struct PagePool {
     void Free() {
         for (int i = 0; i < numChunks; ++i) VirtualFree(chunks[i], 0, MEM_RELEASE);
         free(chunks);
-        *this = PagePool();
+        *this = PagePool(chunkPages);
     }
 };
-PagePool g_shadowPool;  // shadow pages
-PagePool g_logPool;     // "before" images (recycled when the ring drops entries)
+PagePool g_shadowPool(4096);  // shadow pages, 16 MB chunks
+PagePool g_logPool(512);      // "before" images (recycled when the ring drops entries), 2 MB chunks
+bool g_logOverflow = false;     // this save could not log every before-image: older saves are gone
+bool g_shadowOverflow = false;  // a page could not get a shadow: the snapshot cannot be trusted
+unsigned g_fillPages = 0;       // before-images stored as a fill value (no log page)
 
 constexpr uint32_t kNoSlot = 0xFFFFFFFF;  // page never written: content is zero
+// Before-images of pages filled with one byte value (freed heap memory is
+// 0xDD, unused memory 0) are stored as kFillBase + value, without a log page.
+constexpr uint32_t kFillBase = 0xFFFFFE00;
+inline bool IsFill(uint32_t v) { return (v & 0xFFFFFF00) == kFillBase; }
+// Byte value if the page is one value throughout, else -1.
+inline int UniformByte(const unsigned char* p, size_t n) {
+    uint32_t w = *reinterpret_cast<const uint32_t*>(p);
+    if ((w & 0xFF) * 0x01010101u != w) return -1;
+    for (size_t i = 4; i < n; i += 4)
+        if (*reinterpret_cast<const uint32_t*>(p + i) != w) return -1;
+    return (int)(w & 0xFF);
+}
 
 // ---- tracked regions --------------------------------------------------------------------
 struct Region {
@@ -145,7 +170,7 @@ bool LogPageAlloc(uint32_t* idx) {
 }
 
 void LogPageFree(uint32_t idx) {
-    if (idx == kNoSlot) return;
+    if (idx == kNoSlot || IsFill(idx)) return;
     if (g_numFreeLog == g_capFreeLog) {
         g_capFreeLog = g_capFreeLog ? g_capFreeLog * 2 : 4096;
         g_freeLog = static_cast<uint32_t*>(realloc(g_freeLog, g_capFreeLog * sizeof(uint32_t)));
@@ -365,18 +390,33 @@ bool CommitPage(int ri, size_t p, LogEntry* log, unsigned* bytes) {
     if (g_outsideDiag && g_stepMarked && r.stepBit && !r.stepBit[p])
         NoteOutside(ri, p, r.slot[p] != kNoSlot ? g_shadowPool.Get(r.slot[p]) : nullptr, r.base + p * kPage, n);
     uint32_t before = kNoSlot;
+    bool logged = log != nullptr;
     if (r.slot[p] != kNoSlot) {
-        if (log) {
-            if (!LogPageAlloc(&before)) return false;
-            memcpy(g_logPool.Get(before), g_shadowPool.Get(r.slot[p]), n);
-            *bytes += (unsigned)n;
+        int fill = n == kPage ? UniformByte(g_shadowPool.Get(r.slot[p]), n) : -1;
+        if (log && fill >= 0) {
+            before = kFillBase + (uint32_t)fill;  // one byte value throughout: no log page needed
+            ++g_fillPages;
+        } else if (log) {
+            if (LogPageAlloc(&before)) {
+                memcpy(g_logPool.Get(before), g_shadowPool.Get(r.slot[p]), n);
+                *bytes += (unsigned)n;
+            } else {
+                // No memory for the before-image: the query already cleared
+                // the page's written flag, so the new content must still go
+                // to the shadow (else the write is lost and a later load
+                // restores half a change - heap corruption). Older saves can
+                // no longer be rebuilt: Snap2Save drops them.
+                g_logOverflow = true;
+                logged = false;
+            }
         }
     } else if (!g_shadowPool.Alloc(&r.slot[p])) {
+        g_shadowOverflow = true;  // cannot track this page at all: the snapshot is unusable
         return false;
     }
     memcpy(g_shadowPool.Get(r.slot[p]), r.base + p * kPage, n);
     *bytes += (unsigned)n;
-    if (log) log->Add({(uint16_t)ri, (uint32_t)p, before});
+    if (logged) log->Add({(uint16_t)ri, (uint32_t)p, before});
     return true;
 }
 
@@ -522,9 +562,20 @@ void Snap2ProfileLog() {
     }
 }
 
+// Used ends given before the baseline (regions do not exist yet): kept here
+// and applied when the regions are created, so the baseline already knows
+// which part of each arena is in use.
+struct PendingEnd {
+    const unsigned char* in;
+    const unsigned char* end;
+};
+PendingEnd g_pendingEnds[16];
+int g_numPendingEnds = 0;
+
 void Snap2SetUsedEnd(const void* inRegion, const void* usedEnd) {
     auto a = static_cast<const unsigned char*>(inRegion);
     auto e = static_cast<const unsigned char*>(usedEnd);
+    if (!g_baseline && g_numPendingEnds < 16) g_pendingEnds[g_numPendingEnds++] = {a, e};
     for (int ri = 0; ri < g_numRegions; ++ri) {
         Region& r = g_regions[ri];
         if (!r.writeWatch || a < r.base || a >= r.base + r.size) continue;
@@ -562,6 +613,71 @@ uint8_t* EverBits(unsigned char* base, size_t pages) {
         }
     }
     return nullptr;
+}
+// ---- lost-write diagnosis ------------------------------------------------------------------
+// A load restored one page of a freed heap block but not the next page,
+// whose write had gone unrecorded (heap check after a load, two-game test).
+// Two ways a write can be lost: CommitPage failing (pool memory) after the
+// query already cleared the page's written flag, and anything else that
+// leaves a page different from its shadow without a written flag. Messages
+// are kept here and logged after the save (no Log while heap locks are held).
+unsigned g_commitFailures = 0;
+bool g_verify = false;
+unsigned g_verifySaves = 0;
+char g_diagMsg[8][200];
+int g_numDiagMsg = 0;
+void DiagMsg(const char* fmt, ...) {
+    if (g_numDiagMsg >= 8) return;
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(g_diagMsg[g_numDiagMsg++], 200, _TRUNCATE, fmt, ap);
+    va_end(ap);
+}
+void NoteCommitFailure(int ri, size_t p) {
+    if (g_commitFailures++ < 4)
+        DiagMsg("snap2: SAVE LOST A PAGE - region %d page %u could not be recorded (shadow pool %u MB, log pool %u MB, "
+                "%d recycled log pages)",
+                ri, (unsigned)p, (unsigned)(g_shadowPool.used * kPage >> 20), (unsigned)(g_logPool.used * kPage >> 20),
+                g_numFreeLog);
+}
+// Right after a save every tracked page must equal its shadow.
+void VerifyAfterSave() {
+    unsigned bad = 0, checked = 0;
+    for (int ri = 0; ri < g_numRegions; ++ri) {
+        Region& r = g_regions[ri];
+        if (!r.writeWatch) continue;
+        size_t lim = SplitQuery(r) ? BottomEnd(r) : r.pages;
+        for (size_t p = 0; p < r.pages; ++p) {
+            if (p >= lim && p < TopStart(r)) continue;
+            if (r.slot[p] == kNoSlot) continue;  // never shadowed (free memory above the used end at baseline)
+            ++checked;
+            const unsigned char* live = r.base + p * kPage;
+            size_t n = PageBytes(r, p);
+            bool same;
+            if (r.slot[p] == kNoSlot) {
+                same = true;
+                for (size_t i = 0; i < n; i += 4)
+                    if (*reinterpret_cast<const uint32_t*>(live + i)) {
+                        same = false;
+                        break;
+                    }
+            } else {
+                same = memcmp(live, g_shadowPool.Get(r.slot[p]), n) == 0;
+            }
+            if (same) continue;
+            if (bad++ < 4) {
+                ULONG_PTR one[1];
+                ULONG_PTR cnt = 1;
+                DWORD gran = 0;
+                bool flagged = GetWriteWatch(0, r.base + p * kPage, kPage, reinterpret_cast<PVOID*>(one), &cnt, &gran) == 0 && cnt;
+                DiagMsg("snap2: LOST WRITE - region %d page %u (%p) differs from its shadow right after a save; "
+                        "written flag now %s, shadow slot %s",
+                        ri, (unsigned)p, r.base + p * kPage, flagged ? "set" : "clear", r.slot[p] == kNoSlot ? "none" : "yes");
+            }
+        }
+    }
+    DiagMsg("snap2: shadow check after save #%u: %u pages compared, %u differ (log pool %u MB, %u before-images stored as a fill value so far)",
+            g_verifySaves, checked, bad, (unsigned)(g_logPool.used * kPage >> 20), g_fillPages);
 }
 }  // namespace
 
@@ -626,6 +742,14 @@ bool Snap2Baseline(unsigned char* data, size_t dataSize, unsigned char* frame, s
         AddRegion(static_cast<unsigned char*>(arenas[i].alloc), arenas[i].allocSize, true);
     AddRegion(data, dataSize, false);
     AddRegion(frame, frameSize, false);
+    // Used ends known before the baseline (heap high-water marks and tops).
+    {
+        PendingEnd pend[16];
+        int np = g_numPendingEnds;
+        memcpy(pend, g_pendingEnds, sizeof(pend));
+        for (int i = 0; i < np; ++i) Snap2SetUsedEnd(pend[i].in, pend[i].end);
+        g_numPendingEnds = 0;
+    }
 
     size_t totalPages = 0;
     for (int i = 0; i < g_numRegions; ++i) totalPages += g_regions[i].pages;
@@ -642,7 +766,7 @@ bool Snap2Baseline(unsigned char* data, size_t dataSize, unsigned char* frame, s
         }
     }
 
-    unsigned bytes = 0, pages = 0;
+    unsigned bytes = 0, pages = 0, skippedAbove = 0;
     for (int ri = 0; ri < g_numRegions; ++ri) {
         Region& r = g_regions[ri];
         if (r.writeWatch) {
@@ -659,8 +783,19 @@ bool Snap2Baseline(unsigned char* data, size_t dataSize, unsigned char* frame, s
                 size_t p = (reinterpret_cast<unsigned char*>(wb[k]) - r.base) / kPage;
                 if (p < r.pages) ever[p] = 1;
             }
+            // Pages above the heap's used end (free memory, never written in a
+            // fight) get no shadow: saves ~450 MB of the 32-bit address space,
+            // which the rollback logs ran out of at round ends. If one is
+            // written later (the heap grows), its first save logs it as zero -
+            // at every earlier save it was free memory, its content unused.
+            bool split = SplitQuery(r);
+            size_t lim = BottomEnd(r), topStart = TopStart(r);
             for (size_t p = 0; p < r.pages; ++p) {
                 if (!ever[p]) continue;
+                if (split && p >= lim && p < topStart) {
+                    ++skippedAbove;
+                    continue;
+                }
                 // A page without a shadow counts as zero, so running out of
                 // memory here must not be silent.
                 if (!g_shadowPool.Alloc(&r.slot[p])) {
@@ -684,7 +819,25 @@ bool Snap2Baseline(unsigned char* data, size_t dataSize, unsigned char* frame, s
     g_baseline = true;
     g_saves = 1;  // the baseline itself is the first reachable save
     g_stats = {pages, bytes, MsSince(t), (unsigned)(g_shadowPool.used * kPage >> 20)};
-    Log("snap2: baseline %u pages (%u MB) in %.1f ms", pages, bytes >> 20, g_stats.ms);
+    Log("snap2: baseline %u pages (%u MB) in %.1f ms; %u pages above the heaps' used ends left out (%u MB)", pages,
+        bytes >> 20, g_stats.ms, skippedAbove, skippedAbove / 256);
+    g_logOverflow = g_shadowOverflow = false;
+    {
+        // Address space left for rollback logs (32-bit process).
+        size_t freeTotal = 0, freeLargest = 0;
+        MEMORY_BASIC_INFORMATION mbi;
+        for (const unsigned char* a = nullptr; VirtualQuery(a, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+            if (mbi.State == MEM_FREE) {
+                freeTotal += mbi.RegionSize;
+                if (mbi.RegionSize > freeLargest) freeLargest = mbi.RegionSize;
+            }
+            const unsigned char* next = static_cast<const unsigned char*>(mbi.BaseAddress) + mbi.RegionSize;
+            if (next <= a) break;
+            a = next;
+        }
+        Log("snap2: address space left after the baseline: %u MB free, largest free block %u MB",
+            (unsigned)(freeTotal >> 20), (unsigned)(freeLargest >> 20));
+    }
     return true;
 }
 
@@ -740,7 +893,10 @@ void Snap2Save(int ring) {
                     ++g_prof[ri].outside;
                     if (!g_prof[ri].firstOutside) g_prof[ri].firstOutside = (unsigned)p;
                 }
-                if (p < r.pages && CommitPage(ri, p, log, &bytes)) ++regionPages;
+                if (p < r.pages) {
+                    if (CommitPage(ri, p, log, &bytes)) ++regionPages;
+                    else NoteCommitFailure(ri, p);
+                }
             }
             if (check && ri < kProfRegions) {
                 ++g_prof[ri].checks;
@@ -772,6 +928,21 @@ void Snap2Save(int ring) {
     }
     g_outsideDiag = false;
     g_saves = logs + 1;
+    if (g_logOverflow) {
+        // Older saves can no longer be rebuilt (some before-images are missing):
+        // only this save stays reachable. A deeper rollback fails cleanly.
+        for (int i = 0; i < g_saves - 1 && i < kMaxRing; ++i) DropLog(g_log[i]);
+        g_saves = 1;
+        g_logOverflow = false;
+        DiagMsg("snap2: out of address space for rollback logs (log pool %u MB) - older saves dropped, only this "
+                "one can be loaded", (unsigned)(g_logPool.used * kPage >> 20));
+    }
+    if (g_shadowOverflow) {
+        g_baseline = false;  // a page has no shadow: loads would restore garbage, so none are allowed
+        DiagMsg("snap2: out of address space for the shadow (%u MB) - snapshot disabled for this fight",
+                (unsigned)(g_shadowPool.used * kPage >> 20));
+    }
+    if (g_verify && ++g_verifySaves % 1800 == 0) VerifyAfterSave();  // ~150 ms: rarely (every ~30 s)
     g_stats = {pages, bytes, MsSince(t), (unsigned)(g_shadowPool.used * kPage >> 20)};
 }
 
@@ -791,6 +962,7 @@ unsigned RestoreTouched(size_t k0, size_t k1) {
         } else {
             unsigned char* shadow = g_shadowPool.Get(r.slot[p]);
             if (src == kNoSlot) memset(shadow, 0, n);
+            else if (IsFill(src)) memset(shadow, (int)(src & 0xFF), n);
             else memcpy(shadow, g_logPool.Get(src), n);
             memcpy(r.base + p * kPage, shadow, n);
             bytes += (unsigned)n * 2;
@@ -920,4 +1092,39 @@ bool Snap2Load(int back) {
     return true;
 }
 
+}  // namespace mod
+
+namespace mod {
+// Diagnosis: what the last load did to the page holding `addr`.
+void Snap2DescribeAddr(const void* addr, char* out, int cap) {
+    auto a = static_cast<const unsigned char*>(addr);
+    for (int ri = 0; ri < g_numRegions; ++ri) {
+        const Region& r = g_regions[ri];
+        if (a < r.base || a >= r.base + r.size) continue;
+        size_t p = (size_t)(a - r.base) / kPage;
+        bool touched = false;
+        for (size_t k = 0; k < g_touched.n; ++k)
+            if (g_touched.pages[k].region == ri && g_touched.pages[k].page == p) touched = true;
+        int inLogs = 0;
+        for (int i = 0; i < g_saves - 1 && i < kMaxRing; ++i)
+            for (int k = 0; k < g_log[i].n; ++k)
+                if (g_log[i].pages[k].region == ri && g_log[i].pages[k].page == p) ++inLogs;
+        _snprintf_s(out, cap, _TRUNCATE,
+                    "region %d page %u (%s, queried up to page %u%s), restored by the last load: %s, in %d remaining "
+                    "logs, shadow slot %s",
+                    ri, (unsigned)p, r.writeWatch ? "write-watch" : "compare", (unsigned)BottomEnd(r),
+                    p >= BottomEnd(r) && p < TopStart(r) ? " - OUTSIDE the queried range" : "",
+                    touched ? "yes" : "no", inLogs, r.slot[p] == kNoSlot ? "none" : "yes");
+        return;
+    }
+    _snprintf_s(out, cap, _TRUNCATE, "not in any tracked region");
+}
+}  // namespace mod
+
+namespace mod {
+void Snap2SetVerify(bool on) { g_verify = on; }
+void Snap2FlushDiag() {
+    for (int i = 0; i < g_numDiagMsg; ++i) Log("%s", g_diagMsg[i]);
+    g_numDiagMsg = 0;
+}
 }  // namespace mod

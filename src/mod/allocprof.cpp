@@ -9,6 +9,8 @@
 #include "battle.h"
 #include "hooks.h"
 #include "log.h"
+#include "netplay.h"
+#include "rollback.h"
 #include "rva.h"
 #include "stability.h"
 
@@ -277,12 +279,144 @@ void NotePrivCaller(size_t size) {
     LeaveCriticalSection(&g_lock);
 }
 
+// Netplay diagnosis: a game heap used by another thread during a fight. A
+// rollback rewinds the heap arenas, so a block another thread allocated (or
+// freed) after the save is undone under it - suspected cause of the TLSF heap
+// check abort (0x358B..) after a rollback with button mashing.
+volatile LONG g_foreignOps = 0;
+void NoteForeign(void* heap, const char* what, size_t size, void* ret) {
+    if (!g_renderTid || GetCurrentThreadId() == g_renderTid || !NetplaySessionActive()) return;
+    LONG n = InterlockedIncrement(&g_foreignOps);
+    if (n <= 40 || (n & 1023) == 0) {
+        int id = -1;
+        __try {
+            id = *reinterpret_cast<int*>(static_cast<BYTE*>(heap) + 0x30);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        Log("heap: other thread %lu %s %u bytes in heap %d (%p) from 0x%06X (outer 0x%06X), mode %06X - #%ld in this "
+            "netplay session",
+            GetCurrentThreadId(), what, (unsigned)size, id, heap, CallerRva(reinterpret_cast<uintptr_t>(ret)),
+            t_outerCaller ? CallerRva(t_outerCaller) : 0, CurrentModeVtRva(), n);
+    }
+}
+
+// Netplay diagnosis: the Device Heap filled up during a mashing fight (55
+// blocks of 8 MB, each next to a 0x68 block) and the game hung retrying an
+// allocation. Logs big blocks (>= 1 MB) allocated and freed during a netplay
+// session, with the call chain.
+volatile LONG g_bigAllocs = 0, g_bigFrees = 0;
+void* g_bigLive[512];
+int g_numBigLive = 0;
+// Return addresses into game.exe found on the stack (the game's code has no
+// frame pointers, so a stack walk finds nothing): values just after a call.
+void ChainText(char* out, int cap) {
+    out[0] = 0;
+    int shown = 0;
+    auto sp = static_cast<uintptr_t*>(_AddressOfReturnAddress());
+    auto top = reinterpret_cast<uintptr_t*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+    for (int i = 0; i < 0x600 && sp + i < top && shown < 12; ++i) {
+        uintptr_t a = sp[i];
+        if (a < g_base + 0x1000 || a >= g_base + 0x45A000) continue;
+        auto b = reinterpret_cast<const BYTE*>(a);
+        bool afterCall = b[-5] == 0xE8 || (b[-6] == 0xFF && (b[-5] & 0x38) == 0x10) ||
+                         (b[-2] == 0xFF && (b[-1] & 0x38) == 0x10) || (b[-3] == 0xFF && (b[-2] & 0x38) == 0x10);
+        if (!afterCall) continue;
+        int len = lstrlenA(out);
+        if (len + 10 >= cap) break;
+        wsprintfA(out + len, shown ? " < %06X" : "%06X", (unsigned)(a - g_base));
+        ++shown;
+    }
+}
+
+// Netplay diagnosis: the heap check found a free chunk linked to itself right
+// after a re-simulated frame (a double free). A free of a chunk that is
+// already free is logged with where it came from and skipped.
+volatile LONG g_doubleFrees = 0;
+bool DoubleFree(void* heap, void* p) {
+    if (!p || !NetplaySessionActive()) return false;
+    uint32_t head = 0;
+    __try {
+        head = static_cast<uint32_t*>(p)[-1];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (head & 2) return false;  // in use: a normal free
+    LONG n = InterlockedIncrement(&g_doubleFrees);
+    if (n <= 40) {
+        char chain[200];
+        ChainText(chain, sizeof(chain));
+        Log("heap: DOUBLE FREE #%ld of %p (head %08X) in heap %d, %s%s, thread %lu - skipped | %s", n, p, head,
+            *reinterpret_cast<int*>(static_cast<BYTE*>(heap) + 0x30),
+            RollbackInResim() ? "re-simulating, " : "", BattleInStep() ? "in the battle step" : "outside the battle step",
+            GetCurrentThreadId(), chain);
+    }
+    return true;
+}
+void NoteBigAlloc(void* heap, size_t size, void* r) {
+    if (size < 0x100000 || !NetplaySessionActive()) return;
+    LONG n = InterlockedIncrement(&g_bigAllocs);
+    EnterCriticalSection(&g_lock);
+    if (r && g_numBigLive < 512) g_bigLive[g_numBigLive++] = r;
+    int live = g_numBigLive;
+    LeaveCriticalSection(&g_lock);
+    if (n <= 400) {
+        char chain[160];
+        ChainText(chain, sizeof(chain));
+        Log("heap: big alloc #%ld: %u KB in heap %d -> %p, netplay frame %u %s, %s, %d big blocks live | %s", n,
+            (unsigned)(size >> 10), *reinterpret_cast<int*>(static_cast<BYTE*>(heap) + 0x30), r,
+            RollbackCurrentFrame(), RollbackInResim() ? "(re-simulating)" : "(live)",
+            BattleInStep() ? "in the battle step" : "outside the battle step", live, chain);
+    }
+}
+
+// An allocation the heap could not satisfy: the game then retries forever
+// (Sleep(100) loop at 0x2FF740). Logged once with the recent netplay events.
+volatile LONG g_oomLogged = 0;
+void NoteOutOfMemory(void* heap, size_t size) {
+    if (InterlockedExchange(&g_oomLogged, 1)) return;
+    char chain[200];
+    ChainText(chain, sizeof(chain));
+    Log("heap: OUT OF MEMORY - %u KB in heap %d failed (netplay frame %u %s); the game will retry forever | %s",
+        (unsigned)(size >> 10), *reinterpret_cast<int*>(static_cast<BYTE*>(heap) + 0x30), RollbackCurrentFrame(),
+        RollbackInResim() ? "re-simulating" : "live", chain);
+    if (NetplaySessionActive()) RollbackDumpEvents();
+}
+void NoteBigFree(void* p) {
+    if (!p || !NetplaySessionActive()) return;
+    bool found = false;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_numBigLive; ++i)
+        if (g_bigLive[i] == p) {
+            g_bigLive[i] = g_bigLive[--g_numBigLive];
+            found = true;
+            break;
+        }
+    int live = g_numBigLive;
+    LeaveCriticalSection(&g_lock);
+    uint32_t chunk = 0;
+    __try {
+        chunk = static_cast<uint32_t*>(p)[-1] & ~7u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (!found && chunk < 0x100000) return;  // log every free of a big block, also one freed again after a load
+    LONG n = InterlockedIncrement(&g_bigFrees);
+    if (n <= 400) {
+        char chain[160];
+        ChainText(chain, sizeof(chain));
+        Log("heap: big free #%ld: %p, netplay frame %u %s, %d big blocks live | %s", n, p, RollbackCurrentFrame(),
+            RollbackInResim() ? "(re-simulating)" : "(live)", live, chain);
+    }
+}
+
 void* __fastcall Hook_HeapAlloc(void* heap, int edx, size_t size, size_t align) {
     if (g_audioPrivate && heap == g_mainHeap && AudioLockHeldByMe()) {
         NotePrivCaller(size);
         return PrivAlloc(size, align);
     }
+    NoteForeign(heap, "alloc", size, _ReturnAddress());
     void* r = g_heapAlloc(heap, edx, size, align);
+    if (!r && size) NoteOutOfMemory(heap, size);
+    NoteBigAlloc(heap, size, r);
     NoteHighWater(heap, r, size);
     if (heap == g_mainHeap) RecordAlloc(r, size, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     return r;
@@ -293,6 +427,9 @@ void __fastcall Hook_HeapFree(void* heap, int edx, void* p) {
         PrivFree(p);
         return;
     }
+    if (DoubleFree(heap, p)) return;
+    if (p) NoteForeign(heap, "free", 0, _ReturnAddress());
+    NoteBigFree(p);
     if (heap == g_mainHeap) RecordFree(p, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     g_heapFree(heap, edx, p);
 }
@@ -311,6 +448,7 @@ void* __fastcall Hook_HeapRealloc(void* heap, int edx, void* p, size_t size, siz
         NotePrivCaller(size);
         return PrivAlloc(size, align);
     }
+    NoteForeign(heap, "realloc", size, _ReturnAddress());
     void* r = g_heapRealloc(heap, edx, p, size, align);
     NoteHighWater(heap, r, size);
     if (heap == g_mainHeap) {

@@ -846,6 +846,103 @@ state that follows drawing or real time, and go to a private copy in netplay:
 - **Characters:** `LCharacter_cop_sol` (`0x557670`), `LCharacter_nic_cul`
   (`0x559030`), base `LCharacter` (`0x556460`). Move id at `char+0x1C22`;
   `0x1B70B0` sets move `0x167` (likely a hit reaction) and rolls a voice.
+- **Character input path (2026-11-28, open lead):** the character's input
+  history lives at `char+0x1C60` (`0x270C50` shifts it and stores the new
+  entry; `0x270B60` clears 0x850 bytes of it). Its buttons come from
+  `0x1ACA30`, which (when `0x098B00` = `[app+0xC14]` is 2 and the object
+  `[app+0xC2C]` is "playing", flag `+0x50` bit 1) pops them from a per-player
+  queue: `[[app+0xC2C] + 0x20 + player*4]`, ring at `+0x10` (0x14-byte
+  entries), write `+0x14`, read `+0x18`; `0x098810` reads, `0x0988A0`
+  advances. Related code at `0x1A8030..` (NetPlayManager area). In the
+  two-copy test the same button reached the history 2 frames (= the input
+  delay) earlier in the game that owns that player.
+  **Cause found:** that queue is the replay player (`[app+0xC2C]` = the
+  selected replay, list at `+0xC1C..0xC20`); a live fight takes the other
+  branch (`0x1ACF62`): `0x195170(player)` gives the RInput and `0x270910`
+  builds the character's buttons from it. It ORs the bits of `+0x1B4` with a
+  **direct check of the device's live key table** (`0x2CC2B0`; key bytes at
+  `+0x318` present, `+0x3E7` held, `+0x4B6` pressed) found through RInput
+  vfunc 13 (`+0x34`; RDefaultInput `0x300E40`). That part bypasses the input
+  delay. The game's own online input (`RNetInput`, slot 13 = `0x13E7D0`)
+  returns null there, so the mod now does the same for both players during a
+  netplay fight (`Hook_DeviceLookup` in netplay.cpp). Result: a 7611-frame
+  fight with 0 desyncs.
+- **Stage props (2026-11-28):** `LStgobj_*` classes (miniufo, policecar,
+  neko, puppy, taru, ...; all their code is in `0x253000..0x266000`) draw
+  from the fight generator `0x5E2428`, mostly via the range helper. The game
+  updates them in an order tied to their heap addresses, so the two games
+  handed the same draws to different props (miniufo state machine at `+0xFEC`,
+  vfunc 23 = `0x258930`; first desync at frame 141 of a fight on that stage).
+  In netplay their draws now use the private generator.
+- **Draw-side resource cleanup (2026-11-28):** the draw (`RAppBase`,
+  `0x2B3665..0x2B38E4`) walks four lists under the lock at `0x61E0B8`
+  (heads `0x5E2350` / `0x5E23C8` / `0x5E235C` / `0x5E2368`, next link `+0x0C`,
+  end marker 1). An entry with refcount `[+4]` == 1 counts a byte down once
+  per draw (`+0x3C` / `+0x1C` / `+0x9C` / `+0x30`) and releases its resource
+  (`+0x38` / `+0x18` / `+0x98` / `+0x2C`) at 0. List 1 holds `RTexture`s
+  (dtor `0x2A9380` frees the pixel buffer in the Device Heap and calls
+  glDeleteTextures). Character textures are 2048x1024 (8 MB, 32 per fight
+  start / round start, loaded via `0x26EC4F`/`0x26ED61` -> `0x08BA33`).
+  Frames run without a draw (rollback replays, catch-up frames) left released
+  textures alive; at a round end two sets were in memory, the 832 MB Device
+  Heap ran out and `RFixedSizeHeap::alloc` (`0x2FF740` loop) retried forever.
+  The mod now advances the countdowns by the number of skipped draws
+  (`GcSkippedDraws` in rollback.cpp).
+- **Lost snapshot writes (2026-11-28):** the crashes "heap corrupted right
+  after a rollback load" were the snapshot's own fault: when the 16 MB log-pool
+  chunk could not be allocated (32-bit address space: arenas ~1.4 GB + shadow
+  ~1.3 GB + logs ~240 MB), `CommitPage` returned without updating the shadow
+  after the write-watch query had already cleared the page's flag. The write
+  was lost; a later load restored half of a heap change (e.g. a freed block's
+  header on one page, its neighbour's footer on the next). Now: log pool in
+  2 MB chunks, the shadow is always updated, and older saves are dropped when
+  a before-image could not be kept (a deeper rollback then stops netplay
+  cleanly).
+- **Snapshot memory budget (2026-11-28):** the baseline now shadows only
+  each arena up to its used end (heap high-water / dlmalloc top) plus the
+  last 16 pages (-530 MB; ~1.18 GB address space left), and before-images
+  that are one byte value throughout (0xDD freed heap, 0 unused) are stored
+  as a marker (`kFillBase + value`). Round-end logs fell from 300-550 MB to
+  ~45 MB. First full fight at simulated 150 ms + spikes with mashing:
+  4973 frames, ~600 rollbacks, 0 desyncs.
+- **Open (2026-11-28):** desync at a round end in the next fight (frame
+  3734): one game's character ran `LCharacter` slot 154 (`0x1B8FD0`, sets
+  a round-end timer, rolls the voice generator `0x5E243C` via `0x1B90B4`),
+  the other's did not; character 0's input history (cleared by `0x1ACA30`
+  while `[settings+0x18874]` is 2 or 3) differed before it. Round state is
+  now logged per frame (`NoteRoundState`).
+- **Worker threads at fight start (2026-11-28):** at frame 9 of every fight
+  the game creates 4 worker threads suspended (`CreateThread` from
+  `0x29D401`, start `0x29D7C0`) and resumes them later. A rollback across
+  frame 9 created them again and orphaned the first set (suspended forever);
+  one game then hung in the fight teardown (`0x91AB1` -> task wait around
+  `0x34045A`). Fix: frames < 16 only run on confirmed input
+  (`NetplayCanAdvance`), so no rollback can reach them.
+- **Status 2026-11-28:** three full fights at simulated 150 ms RTT + jitter,
+  2% loss and +120 ms spikes, with button mashing: 4854-5582 frames,
+  470-655 rollbacks each, 0 desyncs, no crash or hang.
+- **Rollback cost (2026-11-28):** saves every 2nd predicted frame
+  (`save_every`); replays skip the characters' sprite pixel fill (`0x2ACF70`
+  via the animation player `0x26F110`, ~75% of a replayed GameApp::v8) and
+  reset the sprite caches afterwards. Replayed v8 went from 1.06 to
+  ~0.1 ms/frame, netplay work per frame from ~5.7 to ~2.5 ms.
+- **Locks:** locktrack now records a lock before Enter and drops it after
+  Leave; the old order let a load overwrite a lock a job-system worker
+  (`0x1A5D80`) held (C0000264).
+- **HUD flicker on rollbacks (open):** battle HUD update is `0x0E7570`
+  (thiscall, once per frame from `0x0E1C67`; `BattleHud_GaugeUpper` slot 4,
+  HpGauge slot 4). Ruled out: draw-cleanup catch-up, sprite skip, frozen
+  frames (HUD update on frozen frames, `frozen_hud`), resim render update;
+  save_every=2 makes it worse. Next suspect: GL contents not restored on
+  loads in netplay (TexBackup/BufBackup off).
+- **Allocator:** `RFixedSizeHeap` wraps dlmalloc (mspace at `[heap+0x3C]`).
+  Out of memory = endless `Sleep(100)` retry, not a crash.
+- **Per-player stage and colour (2026-11-28):** a fight with a different
+  stage in each game (UFO stage in one, a prop-less stage in the other),
+  with a different colour picked in each window, ran 5,857 frames with 0
+  desyncs. Only the start differed: the game with the lighter stage waited
+  ~800 stall frames while the other finished loading. So each player can keep
+  their own stage and colour; characters, sides and inputs must still match.
 - **Comparing memory across processes:** heap arenas and game.exe load at
   different addresses, and objects sit at different offsets inside the
   heaps (different allocation history), so raw memory can't be compared.

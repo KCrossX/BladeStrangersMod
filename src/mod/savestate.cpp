@@ -41,6 +41,8 @@ const char* const kHeapNames[] = {"Main", "Device Heap", "BGM", "RANI Anime Data
 HeapInfo g_heaps[8];
 int g_numHeaps = 0;
 bool g_heapsScanned = false;
+bool g_heapCheck = false;        // [savestate] heap_check
+bool g_heapCheckFailed = false;  // report the first failure only
 
 struct Blob {
     BYTE* src;
@@ -569,6 +571,12 @@ void CopySnap2(bool toSnapshot) {
     };
     if (toSnapshot) {
         if (g_snap2NeedBaseline) {
+            setUsedEnds();  // the baseline shadows only the used part of each arena
+            for (int i = 0; i < g_numHeaps; ++i) {
+                BYTE* m = *reinterpret_cast<BYTE**>(g_heaps[i].obj + 0x3C);  // dlmalloc state: top chunk at +0x18
+                if (m >= g_heaps[i].base && m < g_heaps[i].base + g_heaps[i].size)
+                    Snap2SetUsedEnd(g_heaps[i].base, *reinterpret_cast<BYTE**>(m + 0x18) + 0x20);
+            }
             Snap2Baseline(g_v2Data, g_v2DataSize, g_state.stackLo, stackHi - g_state.stackLo);
             g_snap2NeedBaseline = false;
             setUsedEnds();
@@ -809,6 +817,147 @@ void SaveStateConfigure(const wchar_t* iniPath) {
     Log("savestate: configured heaps = %s (+ .data), incremental saves %s other threads", ids,
         g_suspendOnSave ? "suspend" : "do not suspend");
     Snap2Init(GetPrivateProfileIntW(L"savestate", L"parallel_query", 1, iniPath) != 0);
+    g_heapCheck = GetPrivateProfileIntW(L"savestate", L"heap_check", 0, iniPath) != 0;
+    if (g_heapCheck) Log("savestate: heap_check on - the four heaps are walked after loads and around netplay frames");
+    Snap2SetVerify(g_heapCheck);
+}
+
+// ---- heap consistency check (diagnosis) ----------------------------------------------------
+// The RFixedSizeHeap allocator is dlmalloc (an mspace): mstate at [heap+0x3C]
+// (+0x0C topsize, +0x10 least_addr, +0x18 top, +0x28 small bins); chunks have
+// prev_foot at +0, head at +4 (size | 1 prev in use | 2 in use), free chunks
+// link fd +8 / bk +0xC. Walks every chunk from the mstate's own chunk to top
+// and checks sizes, in-use bits and free-list links - the things the
+// allocator's own checks abort on, but found right after the step that broke
+// them instead of at the next unlucky alloc/free.
+bool SaveStateCheckHeaps(const char* when, unsigned frame) {
+    if (!g_heapCheck || g_heapCheckFailed) return true;
+    if (!g_heapsScanned) ScanHeaps();
+    LARGE_INTEGER t0, t1, fq;
+    QueryPerformanceCounter(&t0);
+    char bad[256] = "";
+    BYTE* badQ = nullptr;
+    BYTE* badPrev = nullptr;
+    unsigned chunks = 0;
+    for (int hi = 0; hi < g_numHeaps && !bad[0]; ++hi) {
+        const HeapInfo& h = g_heaps[hi];
+        auto cs = reinterpret_cast<CRITICAL_SECTION*>(h.obj + 0x08);
+        if (!TryEnterCriticalSection(cs)) continue;  // another thread is in it right now
+        __try {
+            BYTE* lo = h.base;
+            BYTE* end = h.base + h.size;
+            BYTE* m = *reinterpret_cast<BYTE**>(h.obj + 0x3C);
+            if (m < lo || m >= end) {
+                wsprintfA(bad, "heap %d: control block %p outside the arena", h.id, m);
+                __leave;
+            }
+            BYTE* top = *reinterpret_cast<BYTE**>(m + 0x18);
+            BYTE* dv = *reinterpret_cast<BYTE**>(m + 0x14);  // "designated victim": free but in no bin
+            uint32_t topsize = *reinterpret_cast<uint32_t*>(m + 0x0C);
+
+            BYTE* q = m - 8;
+            bool prevInUse = true;
+            BYTE* prevQ = nullptr;
+            unsigned n = 0;
+            while (q != top) {
+                if (q < lo || q + 16 > end) {
+                    wsprintfA(bad, "heap %d: chunk %p outside the arena (after %u chunks)", h.id, q, n);
+                    break;
+                }
+                uint32_t head = *reinterpret_cast<uint32_t*>(q + 4);
+                uint32_t size = head & ~7u;
+                if (size < 16 || q + size > end || (q < top && q + size > top)) {
+                    badQ = q;
+                    badPrev = prevQ;
+                    wsprintfA(bad, "heap %d: chunk %p has a bad size %08X (head %08X)", h.id, q, size, head);
+                    break;
+                }
+                if (((head & 1) != 0) != prevInUse) {
+                    badQ = q;
+                    badPrev = prevQ;
+                    wsprintfA(bad, "heap %d: chunk %p says the previous chunk is %s, it is not (head %08X)", h.id, q,
+                              (head & 1) ? "in use" : "free", head);
+                    break;
+                }
+                bool inUse = (head & 2) != 0;
+                if (!inUse && q != dv) {
+                    BYTE* fd = *reinterpret_cast<BYTE**>(q + 8);
+                    BYTE* bk = *reinterpret_cast<BYTE**>(q + 12);
+                    bool fdOk = (fd >= m && fd < m + 0x200) || (fd >= lo && fd < end);
+                    bool bkOk = (bk >= m && bk < m + 0x200) || (bk >= lo && bk < end);
+                    if (!fdOk || !bkOk || *reinterpret_cast<BYTE**>(fd + 12) != q ||
+                        *reinterpret_cast<BYTE**>(bk + 8) != q) {
+                        badQ = q;
+                        badPrev = prevQ;
+                        wsprintfA(bad, "heap %d: free chunk %p (size %X) has broken links fd %p bk %p", h.id, q, size,
+                                  fd, bk);
+                        break;
+                    }
+                    if (*reinterpret_cast<uint32_t*>(q + size) != size) {
+                        badQ = q;
+                        badPrev = prevQ;
+                        wsprintfA(bad, "heap %d: free chunk %p (size %X): next chunk's footer says %X", h.id, q, size,
+                                  *reinterpret_cast<uint32_t*>(q + size));
+                        break;
+                    }
+                }
+                prevInUse = inUse;
+                prevQ = q;
+                q += size;
+                if (++n > 20000000) break;
+            }
+            chunks += n;
+            if (!bad[0] && q == top) {
+                uint32_t th = *reinterpret_cast<uint32_t*>(top + 4);
+                if ((th & ~7u) != topsize || ((th & 1) != 0) != prevInUse)
+                    wsprintfA(bad, "heap %d: top chunk %p head %08X vs topsize %X", h.id, top, th, topsize);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            wsprintfA(bad, "heap %d: access violation while walking it", h.id);
+        }
+        LeaveCriticalSection(cs);
+    }
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    double ms = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(fq.QuadPart);
+    static unsigned s_runs = 0;
+    if (s_runs++ < 3) Log("heap check (%s, frame %u): %u chunks in %.2f ms - %s", when, frame, chunks, ms, bad[0] ? "BAD" : "ok");
+    if (bad[0]) {
+        g_heapCheckFailed = true;
+        Log("HEAP CHECK FAILED %s (frame %u): %s", when, frame, bad);
+        BYTE* who[2] = {badPrev, badQ};
+        const char* names[2] = {"previous chunk", "this chunk"};
+        for (int i = 0; i < 2; ++i) {
+            if (!who[i]) continue;
+            char desc[320];
+            Snap2DescribeAddr(who[i] + 4, desc, sizeof(desc));
+            uint32_t w[4] = {};
+            __try {
+                memcpy(w, who[i], sizeof(w));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            uint32_t extent = (w[1] & ~7u) ? (w[1] & ~7u) + 8 : 16;
+            if (extent > 0x10000) extent = 0x10000;
+            int kept = 0;
+            for (int k = 0; k < g_keptAtLastLoad && k < kMaxKept; ++k)
+                if (g_kept[k].p < who[i] + extent && g_kept[k].p + g_kept[k].n > who[i]) {
+                    ++kept;
+                    Log("    kept-live range #%d at %p (+0x%X into the chunk), %u bytes, written back after the load", k,
+                        g_kept[k].p, (unsigned)(g_kept[k].p - who[i]), (unsigned)g_kept[k].n);
+                }
+            Log("  %s %p: words %08X %08X %08X %08X | %s | %d kept-live ranges inside", names[i], who[i], w[0], w[1],
+                w[2], w[3], desc, kept);
+        }
+        Log("  %d ranges were kept live by the last load (locks held by other threads, input queues, ...)",
+            g_keptAtLastLoad);
+        if (badPrev && badQ) {
+            char d2[320];
+            Snap2DescribeAddr(badQ - 4, d2, sizeof(d2));
+            Log("  the word before this chunk (previous chunk's footer area) %p: %s", badQ - 4, d2);
+        }
+        return false;
+    }
+    return true;
 }
 
 // ---- ring API for rollback ---------------------------------------------------------------
@@ -868,6 +1017,7 @@ bool SaveStateRingSave(int ring, RingTimes* times) {
     if (!TaskGateClose(g_gateTimeoutMs)) return false;
     tm.gateMs = Since(t);
     CopyAll(true);
+    Snap2FlushDiag();  // lost-write diagnosis (heap_check)
     {
         // Locks other threads hold in this save's image (see SaveStateRingLoad).
         HeldAtSave& h = g_heldAtSave[(unsigned)(g_saveIndex + 1) % kHeldSlots];
@@ -1076,4 +1226,60 @@ bool SaveStateLoad() {
     return true;
 }
 
+}  // namespace mod
+
+namespace mod {
+// Watchdog diagnosis: how full each heap is (no lock: the game is stuck).
+void SaveStateLogHeapUse() {
+    if (!g_heapsScanned) return;
+    for (int hi = 0; hi < g_numHeaps; ++hi) {
+        const HeapInfo& h = g_heaps[hi];
+        __try {
+            BYTE* m = *reinterpret_cast<BYTE**>(h.obj + 0x3C);
+            BYTE* top = *reinterpret_cast<BYTE**>(m + 0x18);
+            uint32_t topsize = *reinterpret_cast<uint32_t*>(m + 0x0C);
+            unsigned long long used = 0, freeb = 0;
+            unsigned big = 0, n = 0;
+            unsigned long long bigBytes = 0;
+            for (BYTE* q = m - 8; q < top && n < 20000000; ++n) {
+                uint32_t size = *reinterpret_cast<uint32_t*>(q + 4) & ~7u;
+                if (size < 16) break;
+                if (*reinterpret_cast<uint32_t*>(q + 4) & 2) {
+                    used += size;
+                    if (size >= 0x100000) {
+                        ++big;
+                        bigBytes += size;
+                    }
+                } else {
+                    freeb += size;
+                }
+                q += size;
+            }
+            Log("heap %d (%s): %u MB in use, %u MB free below the top, %u MB left at the top; %u blocks >= 1 MB in "
+                "use (%u MB)",
+                h.id, h.id < 4 ? kHeapNames[h.id] : "?", (unsigned)(used >> 20), (unsigned)(freeb >> 20),
+                topsize >> 20, big, (unsigned)(bigBytes >> 20));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("heap %d: could not be read", h.id);
+        }
+    }
+}
+}  // namespace mod
+
+namespace mod {
+// Bytes left at the top of heap `id` (dlmalloc top chunk), or SIZE_MAX if unknown.
+size_t SaveStateHeapTopFree(int id) {
+    if (!g_heapsScanned) ScanHeaps();
+    for (int i = 0; i < g_numHeaps; ++i) {
+        if (g_heaps[i].id != id) continue;
+        __try {
+            BYTE* m = *reinterpret_cast<BYTE**>(g_heaps[i].obj + 0x3C);
+            if (m < g_heaps[i].base || m >= g_heaps[i].base + g_heaps[i].size) return SIZE_MAX;
+            return *reinterpret_cast<uint32_t*>(m + 0x0C);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return SIZE_MAX;
+        }
+    }
+    return SIZE_MAX;
+}
 }  // namespace mod

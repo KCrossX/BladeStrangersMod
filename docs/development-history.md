@@ -286,6 +286,59 @@ Steam P2P API). Built in steps, each tested by the user:
   netplay. Inputs were confirmed identical on every frame. Per-frame
   character dumps (`chars_trace.bin`) with an offline diff found cause 5.
 
+**2026-11-28 — in sync, then stable under a bad connection, then faster.**
+
+- **The last desyncs.** A hardware watchpoint on a character's button field
+  showed the owner's game saw a press 2 frames (the input delay) early: the
+  character's input is the delayed state *or'ed with a direct look at the
+  controller's live key table*. The game's own online input class returns
+  nothing for that lookup, so the mod does the same for both players. Next,
+  stage props (mini UFOs etc.) drew from the fight's generator in an order
+  tied to heap addresses — their draws now use the private generator too
+  (a side effect: each player can keep their own stage and colour). Fights
+  then ran thousands of frames with 0 desyncs.
+- **A simulated bad connection** for the two-copy test (`udp_sim`: 75 ms each
+  way, jitter, 2 % loss, +120 ms spikes every 10 s) plus button mashing
+  turned up a run of crashes and hangs, each traced with new instruments
+  (heap walker, double-free and big-allocation logs, a watchdog, a thread
+  and heap reader for stuck games):
+  1. *Heap "corrupted" right after loads* — the snapshot's own fault: the
+     32-bit address space ran out, a rollback log page could not be
+     allocated, and the save dropped the page's change after Windows had
+     already cleared its "written" flag. Now the shadow is always updated
+     (older saves are dropped instead), the baseline copies only the used
+     part of each heap (−530 MB), and pages of one repeated byte are logged as
+     a marker (round-end logs fell from 300–550 MB to ~45 MB).
+  2. *Hang at round ends* — the game frees textures from a countdown that
+     advances once per *draw*; replays and catch-up frames don't draw, so the
+     old round's 32 character textures (8 MB each) were still alive when the
+     new ones loaded and the 832 MB Device Heap ran out (the allocator then
+     retries forever). Now textures are released when an allocation actually
+     fails.
+  3. *Hang in the fight teardown* — at frame 9 the game creates 4 worker
+     threads suspended and starts them later; a rollback across frame 9
+     created them again and orphaned the first set. The first 16 frames now
+     only run on confirmed input.
+  4. *Stuck fight end* — the finished game stopped sending while the other
+     still lacked its last inputs (packet loss). The finished game now keeps
+     resending for 4 s; a game that waits 10 s for the other ends netplay
+     and plays on locally.
+  5. *C0000264 in a job-system worker* — lock tracking recorded a lock after
+     taking it and forgot it before releasing it; a load in that gap
+     overwrote a held lock. Now recorded before and dropped after.
+- **Cheaper rollbacks.** Saves every second predicted frame (`save_every=2`;
+  saves were a third of the frame time). A sampling profiler of replays
+  showed ~75 % of the replayed object update was the characters' sprite
+  pixel fill; replays now skip it and reset the sprite caches. Netplay work
+  fell from ~5.7 to ~2.5 ms per frame; replayed object update from 1.06 to
+  ~0.1 ms.
+- **Result:** at 150 ms round trip with spikes, loss and mashing, many whole
+  fights in a row with 0 desyncs and no crash or hang; median ~53 fps.
+- **Open:** the HUD (win count, timer, health bar) flickers on rollbacks —
+  ruled out so far: draw-cleanup timing, the sprite skip, frozen frames, the
+  render update in replays; saving every second frame makes it worse. A
+  character sprite can show a wrong frame once after a rollback (sprite skip).
+
 ---
 
 ## 4. What we learned about the engine
@@ -454,6 +507,8 @@ The savestate is dropped automatically when the battle ends.
 | `src/mod/locktrack.*` | Locks held by other threads (kept live by loads) |
 | `src/mod/macro.*` | Menu macro: record (Home) and replay (End) the trip into a fight |
 | `src/mod/overlay.*`, `version.h` | Title label, in-fight stats strip, build check warning |
+| `src/mod/window.*` | Remembers the window's position and size |
+| `src/mod/hudprobe.*` | Diagnosis: HUD calls per kind of netplay frame |
 | `src/mod/frameprof.h` | Per-frame time breakdown for slow-frame reports |
 | `tools/*.ps1` | Proxy generator, RTTI extractor, disassembler, pool scanner, thread snapshot |
 
@@ -467,7 +522,11 @@ request refused (see log).
 **Two-copy netplay test:** `game\bsmod.ini` and `game2\bsmod.ini` carry
 `[netplay] mode=2` with `side`, `port`, `remote`, `local_input` (game2 echoes
 P1); `game2\bsmod.ini` reads the macro from `..\game\macro.bin`. `build.ps1
--Install` installs into both folders.
+-Install` installs into both folders. `udp_sim=1` (with `sim_latency_ms`,
+`sim_jitter_ms`, `sim_loss_percent`, `sim_spike_*`) delays the copies' packets
+like a real connection. Rollback tuning: `[netplay] save_every`,
+`[rollback] sprite_skip`, `gc_catchup`, `frozen_hud`, `resim_render_update`;
+diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
 
 ---
 
@@ -488,13 +547,14 @@ P1); `game2\bsmod.ini` reads the macro from `..\game\macro.bin`. `build.ps1
   (restart, big effects).
 - Tested on a single PC.
 - All addresses are for one game build (PE timestamp 1617093048).
-- **Netplay is not in sync yet:** two copies still diverge after ~14 s of a
-  fight (frame 827 in the last test). Steam P2P is not implemented (UDP only).
-- At high latency (≥140 ms round trip) deep rollbacks still cost 10–20 ms;
-  a re-run frame costs ~1.3 ms (object update ~0.9 of it) plus ~4 ms per load.
-- The character trace finds the characters through their display-code random
-  draws, which now go to the private generator — it needs another way to
-  find them.
+- **Netplay:** in sync and stable in the two-copy test at a simulated 150 ms;
+  Steam P2P is not implemented (UDP only); tested on one PC.
+- Frame rate under heavy rollback: median ~53 fps, dips to ~30–40 (a load
+  ~4.7 ms, a replayed frame ~0.8 ms, a save ~2.5 ms).
+- The HUD flickers on rollbacks; a character sprite can be wrong for one
+  frame after a rollback.
+- Diagnostics from the desync and crash hunts are still built in (heap
+  check, allocation/thread/HUD probes, character dumps, round-state log).
 
 ## 10. Next steps
 
@@ -504,7 +564,7 @@ P1); `game2\bsmod.ini` reads the macro from `..\game\macro.bin`. `build.ps1
    v7 + v8), live audio, GPU state checked, diagnostics behind a switch.
    Optional: shrink the 1.2 GB shadow.
 3. **Phase 6 — netplay** (in progress): driver, simulated link, UDP two-copy
-   test, time sync, checksums and the menu macro are done. Next: find the
-   remaining cross-process desync (fix the character trace, then continue the
-   per-frame diff), then Steam P2P (lobbies, invites), then cheaper deep
-   rollbacks (the per-object update in re-simulated frames).
+   test, time sync, checksums, menu macro, cross-process sync and stability
+   at 150 ms are done. Next: the HUD flicker (suspect: GPU contents not
+   restored by loads in netplay), the one-frame sprite glitch, removing the
+   diagnostics, then Steam P2P (lobbies, invites), then 60 fps at 150–200 ms.

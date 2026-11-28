@@ -25,6 +25,11 @@ void Snap2Drop();           // forget everything (battle ended)
 void Snap2Save(int ring);
 // Returns memory to the state of the save `back` saves ago (0 = latest).
 bool Snap2Load(int back);
+// Diagnosis: what the last load did to the page holding addr.
+void Snap2DescribeAddr(const void* addr, char* out, int cap);
+// Diagnosis: shadow check every 60 saves; messages logged by Snap2FlushDiag (after a save).
+void Snap2SetVerify(bool on);
+void Snap2FlushDiag();
 int Snap2Saves();           // saves currently reachable
 
 struct Snap2Stats {

@@ -34,4 +34,10 @@ bool SaveStateRegion(int which, unsigned char** base, unsigned* size);
 void SaveStateOnFrame();
 // Logs all RFixedSizeHeap instances found on the main thread's stack.
 void SaveStateLogHeaps();
+// [savestate] heap_check=1: walks the four heaps; logs and returns false on the first broken one.
+bool SaveStateCheckHeaps(const char* when, unsigned frame);
+// Logs how full each heap is (watchdog).
+void SaveStateLogHeapUse();
+// Bytes left at the top of heap id (0 Main, 1 Device Heap, ...), SIZE_MAX if unknown.
+size_t SaveStateHeapTopFree(int id);
 }  // namespace mod

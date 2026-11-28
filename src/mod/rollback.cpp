@@ -15,6 +15,8 @@
 #include "log.h"
 #include "netplay.h"
 #include "pacing.h"
+#include "hudprobe.h"
+#include "iat.h"
 #include "savestate.h"
 #include "snap2.h"
 #include "texbackup.h"
@@ -24,7 +26,11 @@ void LogAfter();         // afterimage trace (defined below)
 void InstallModeHook();  // GameApp::v7 hook (defined below)
 void DumpNetEvents();  // netplay crash forensics (defined below)
 void CaptureCharObjects(unsigned callsSeen);  // character fingerprint (defined below)
+void NoteCharCandidate(uintptr_t obj);
 void AppendCharTrace(unsigned frame);
+void InvalidateCharSprites();  // after a replay: characters decode their current sprite again (defined below)
+void InstallSpriteSkip();      // replays skip the characters' sprite pixel work (defined below)
+void InstallOomRelease();      // Device Heap out of memory: release waiting textures (defined below)
 uint32_t CharFingerprint(unsigned frame);
 void InstallRangeHook();  // desync dumps (defined below)
 extern int g_numSoundRng;  // private sound-pick generators (defined below)
@@ -87,6 +93,11 @@ bool g_requestToggle = false;
 unsigned g_frame = 0;      // next sim frame to step
 bool g_injecting = false;  // resimulation: pops come from the history
 bool g_inResim = false;    // inside a re-simulated frame (GameApp::v7 replay)
+int g_saveEvery = 2;       // [netplay] save_every (see NetNeedsSave)
+bool g_gcCatchUp = false;    // [rollback] gc_catchup: skipped-draw catch-up of the draw cleanup (off: HUD flicker)
+bool g_gcCatchUpAll = true;  // [rollback] gc_catchup_all: skipped-draw catch-up for all four cleanup lists (0 = textures only)
+bool g_spriteSkip = true;    // [rollback] sprite_skip: replays skip the characters' sprite pixel fill
+bool g_frozenHud = false;    // [rollback] frozen_hud: frozen frames also run the battle HUD manager (did not cure the flicker)
 // [rollback] diagnostics: the desync-hunt traces (caller stack walks, LEffect
 // and afterimage traces, clock and outside-latch input traces, and the
 // pages-written-between-frames report, which queries every arena once more
@@ -420,6 +431,106 @@ void ReseedShadows(unsigned frame) {
     ReleaseSRWLockExclusive(&g_shadowLock);
 }
 
+// ---- replay profiler (diagnosis) ------------------------------------------------------------
+// [rollback] profile_resim=1: while a replay runs GameApp::v8, a helper thread
+// samples the render thread (suspend, read eip + stack, resume) and counts
+// game code addresses: the leaf (eip) and, inclusively, every return address
+// found on the stack. After enough samples the hottest ones are logged once.
+bool g_profResim = false;
+volatile LONG g_inReplayV8 = 0;
+DWORD g_profTid = 0;
+struct ProfSlot {
+    uint32_t addr;
+    uint32_t count;
+};
+constexpr int kProfSlots = 8192;
+ProfSlot g_profLeaf[kProfSlots], g_profIncl[kProfSlots];
+unsigned g_profSamples = 0;
+
+void ProfAdd(ProfSlot* t, uint32_t a) {
+    for (uint32_t i = (a * 2654435761u) >> 19;; i = (i + 1) & (kProfSlots - 1)) {
+        if (t[i].addr == a) {
+            ++t[i].count;
+            return;
+        }
+        if (!t[i].addr) {
+            t[i].addr = a;
+            t[i].count = 1;
+            return;
+        }
+    }
+}
+
+void ProfReport() {
+    auto top = [](ProfSlot* t, int n, const char* what) {
+        Log("resim profile: top %s (of %u samples while replays ran GameApp::v8):", what, g_profSamples);
+        static bool used[kProfSlots];
+        memset(used, 0, sizeof(used));
+        for (int k = 0; k < n; ++k) {
+            int best = -1;
+            for (int i = 0; i < kProfSlots; ++i)
+                if (t[i].addr && !used[i] && (best < 0 || t[i].count > t[best].count)) best = i;
+            if (best < 0) break;
+            used[best] = true;
+            Log("  %06X  %5.1f%%", t[best].addr, 100.0 * t[best].count / g_profSamples);
+        }
+    };
+    top(g_profIncl, 40, "return addresses on the stack (inclusive)");
+    top(g_profLeaf, 20, "code locations (exclusive)");
+}
+
+DWORD WINAPI ProfThread(void*) {
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, g_profTid);
+    if (!h) return 0;
+    uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    while (g_profSamples < 6000) {
+        if (!g_inReplayV8) {
+            Sleep(0);
+            continue;
+        }
+        if (SuspendThread(h) == (DWORD)-1) break;
+        CONTEXT c = {};
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(h, &c) && g_inReplayV8) {
+            ++g_profSamples;
+            if (c.Eip >= base && c.Eip < base + 0x45A000) ProfAdd(g_profLeaf, (uint32_t)(c.Eip - base));
+            else ProfAdd(g_profLeaf, 0xFFFFFF);  // outside game.exe (driver, system, mod)
+            uint32_t seen[48];
+            int ns = 0;
+            __try {
+                auto sp = reinterpret_cast<const uintptr_t*>(c.Esp);
+                for (int i = 0; i < 0x1000 && ns < 48; ++i) {
+                    uintptr_t a = sp[i];
+                    if (a < base + 0x1000 || a >= base + 0x45A000) continue;
+                    auto b = reinterpret_cast<const BYTE*>(a);
+                    bool call = b[-5] == 0xE8 || (b[-6] == 0xFF && (b[-5] & 0x38) == 0x10) ||
+                                (b[-2] == 0xFF && (b[-1] & 0x38) == 0x10) || (b[-3] == 0xFF && (b[-2] & 0x38) == 0x10);
+                    if (!call) continue;
+                    uint32_t r = (uint32_t)(a - base);
+                    bool dup = false;
+                    for (int k = 0; k < ns && !dup; ++k) dup = seen[k] == r;
+                    if (!dup) seen[ns++] = r;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            ResumeThread(h);
+            for (int k = 0; k < ns; ++k) ProfAdd(g_profIncl, seen[k]);
+        } else {
+            ResumeThread(h);
+        }
+        // ~150 us between samples
+        QueryPerformanceCounter(&t0);
+        do {
+            YieldProcessor();
+            QueryPerformanceCounter(&t1);
+        } while ((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart < 150);
+    }
+    CloseHandle(h);
+    return 0;
+}
+
 void ReplayLate(unsigned frame) {
     const FrameRec& rec = Rec(frame);
     if (!g_replayLate || !g_appSelf || rec.frame != frame || !rec.haveLate) return;
@@ -427,7 +538,18 @@ void ReplayLate(unsigned frame) {
     g_phase = 2;
     if (g_netActive) ReseedShadows(frame);
     if (!g_resimRenderUpdate) g_skipRenderUpdate = 1;
+    if (g_profResim && !g_profTid) {
+        g_profTid = GetCurrentThreadId();
+        CloseHandle(CreateThread(nullptr, 0, ProfThread, nullptr, 0, nullptr));
+    }
+    static bool s_reported = false;
+    if (g_profResim && !s_reported && g_profSamples >= 6000) {
+        s_reported = true;
+        ProfReport();
+    }
+    InterlockedExchange(&g_inReplayV8, 1);
     g_appLate(g_appSelf, nullptr, rec.lateArg);
+    InterlockedExchange(&g_inReplayV8, 0);
     g_skipRenderUpdate = 0;
     g_phase = 0;
     g_inResim = false;
@@ -463,7 +585,7 @@ int Step(void* battle) {
         // Offline diffing: a snapshot every 60 frames (live run only; re-runs overwrite the ring slot
         // but the file of a frame is written when it is first run live - good enough with confirmed input).
         if (!resim && g_frame % 60 == 20) RollbackWriteCharDump(g_frame);  // no-op until the characters are known
-        if (!resim) AppendCharTrace(g_frame);  // every frame of the first 30 s into one file
+        // (AppendCharTrace: per-frame character trace file - desync hunting only, off)
     }
     // Desync hunting: the first frames' random draws, to line up the two games' logs.
     if (g_netActive && !resim && g_frame < 30) {
@@ -624,11 +746,53 @@ void LogAfter() {
     }
 }
 
+// Netplay diagnosis: at a fight's end one game hung in the teardown waiting
+// for a task, with five threads that never started (suspended at their start
+// routine, 0 ms CPU). Logs every thread the game creates during a netplay
+// fight: creation flags, start routine, caller, frame, live or re-simulated.
+using CreateThreadFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+CreateThreadFn g_createThread = nullptr;
+HANDLE WINAPI Hook_CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE start, LPVOID arg,
+                                DWORD flags, LPDWORD tid) {
+    DWORD id = 0;
+    HANDLE h = g_createThread(sa, stack, start, arg, flags, &id);
+    if (tid) *tid = id;
+    if (g_netActive) {
+        static unsigned s_logs = 0;
+        if (s_logs++ < 200) {
+            static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            auto rva = [](uintptr_t a) { return a >= base && a < base + 0x800000 ? (unsigned)(a - base) : (unsigned)a; };
+            Log("netplay: game created thread %lu%s, start 0x%06X, called from 0x%06X, at frame %u (%s)", id,
+                (flags & CREATE_SUSPENDED) ? " SUSPENDED" : "", rva(reinterpret_cast<uintptr_t>(start)),
+                rva(reinterpret_cast<uintptr_t>(_ReturnAddress())), g_frame, g_inResim ? "re-simulating" : "live");
+        }
+    }
+    return h;
+}
+
 void RollbackInstall(const wchar_t* iniPath) {
     CrashLogSetExtra(&DumpNetEvents);
+    InstallSpriteSkip();
+    InstallOomRelease();
+    HudProbeInstall();
+    g_createThread = reinterpret_cast<CreateThreadFn>(
+        HookIat(GetModuleHandleW(nullptr), "KERNEL32.dll", "CreateThread", reinterpret_cast<void*>(&Hook_CreateThread)));
+    Log("rollback: CreateThread hook %s", g_createThread ? "ok" : "missing (the game does not import it)");
     HookGame(0x092400, &Hook_AppLate, &g_appLate, "GameApp::v8 (per-frame object update)");
     InstallModeHook();
     g_replayLate = GetPrivateProfileIntW(L"rollback", L"replay_late", 1, iniPath) != 0;
+    g_profResim = GetPrivateProfileIntW(L"rollback", L"profile_resim", 0, iniPath) != 0;
+    g_gcCatchUp = GetPrivateProfileIntW(L"rollback", L"gc_catchup", 0, iniPath) != 0;
+    g_gcCatchUpAll = GetPrivateProfileIntW(L"rollback", L"gc_catchup_all", 1, iniPath) != 0;
+    g_spriteSkip = GetPrivateProfileIntW(L"rollback", L"sprite_skip", 1, iniPath) != 0;
+    g_frozenHud = GetPrivateProfileIntW(L"rollback", L"frozen_hud", 0, iniPath) != 0;
+    Log("rollback: frozen frames %s the battle HUD (frozen_hud)", g_frozenHud ? "update" : "do not update");
+    Log("rollback: draw cleanup catch-up for %s, replays %s the characters' sprite pixels", g_gcCatchUpAll ? "all lists" : "textures only",
+        g_spriteSkip ? "skip" : "keep");
+    g_saveEvery = GetPrivateProfileIntW(L"netplay", L"save_every", 2, iniPath);
+    if (g_saveEvery < 1) g_saveEvery = 1;
+    if (g_saveEvery > 4) g_saveEvery = 4;
+    Log("rollback: netplay saves every %d predicted frame(s) (save_every)", g_saveEvery);
     g_resimRenderUpdate = GetPrivateProfileIntW(L"rollback", L"resim_render_update", 0, iniPath) != 0;
     HookGame(0x2CE1D0, reinterpret_cast<void*>(&Thunk_RenderUpdate), &g_renderUpdate, "render manager update");
     Log("rollback: re-simulated frames %s the render managers' update (resim_render_update=%d)",
@@ -751,6 +915,31 @@ using ModeUpdateFn = void(__fastcall*)(void* self, void* edx);
 ModeUpdateFn g_modeUpdate = nullptr;
 
 // Runs one frame's v7 (resim: v8 too, as appUpdate would) and advances g_frame.
+// Netplay diagnosis: a fight desynced at a round end (one game's character
+// entered a round-end state, LCharacter slot 154, the other's did not; its
+// input history was being cleared, which the character code does while
+// [settings+0x18874] is 2 or 3). Logs every change of that round-state field
+// (and [settings+0x18768]) with the frame, live or re-simulated.
+void NoteRoundState(bool resim) {
+    static int s_last1 = -12345, s_last2 = -12345;
+    static unsigned s_logs = 0;
+    __try {
+        auto app = *static_cast<uint8_t**>(GameRva(0x5F0860));
+        if (!app) return;
+        auto set = *reinterpret_cast<uint8_t**>(app + 0x9E4);
+        if (!set) return;
+        int v1 = *reinterpret_cast<int*>(set + 0x18874);
+        int v2 = *reinterpret_cast<int*>(set + 0x18768);
+        if (v1 == s_last1 && v2 == s_last2) return;
+        if (s_logs++ < 300)
+            Log("netplay: round state at frame %u (%s): [settings+0x18874] %d -> %d, [settings+0x18768] %d -> %d",
+                g_frame, resim ? "re-simulated" : "live", s_last1, v1, s_last2, v2);
+        s_last1 = v1;
+        s_last2 = v2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void RunFrame(void* app, bool resim) {
     g_inResim = resim;
     g_phase = 1;
@@ -759,6 +948,7 @@ void RunFrame(void* app, bool resim) {
     LONGLONG t1 = FrameProfNow();
     g_phase = 0;
     g_inResim = false;
+    if (g_netActive) NoteRoundState(resim);  // state after frame g_frame ran
     ++g_frame;
     if (resim) {
         ReplayLate(g_frame - 1);
@@ -898,7 +1088,17 @@ int NetSavesBackTo(unsigned f, unsigned* saved) {
 
 // Live frame f will be latched with a predicted remote input: it may become
 // a rollback target.
-bool NetNeedsSave(unsigned f) { return (int)f > NetplayConfirmedFrame(); }
+// Live frame f runs on a predicted remote input: it may become a rollback
+// target. Saves cost ~3.6 ms (at 150 ms nearly every frame is unconfirmed),
+// so only every save_every-th such frame is saved; a rollback then loads the
+// latest save at or before the mispredicted frame and replays at most
+// save_every-1 extra frames (~1.7 ms each) - far cheaper, rollbacks are ~8x
+// rarer than saves. The first unconfirmed frame is always saved.
+bool NetNeedsSave(unsigned f) {
+    int c = NetplayConfirmedFrame();
+    if ((int)f <= c) return false;
+    return g_saveEvery <= 1 || (int)f == c + 1 || f % (unsigned)g_saveEvery == 0;
+}
 
 // Re-simulation saves only the first frame still waiting for its remote
 // input. Remote inputs arrive in order, so the next misprediction is almost
@@ -908,6 +1108,203 @@ bool NetNeedsSave(unsigned f) { return (int)f > NetplayConfirmedFrame(); }
 bool NetResimNeedsSave(unsigned f) { return (int)f == NetplayConfirmedFrame() + 1; }
 
 void NetStop(const char* why);
+
+// ---- draw-side resource cleanup -----------------------------------------------------------
+// The draw (RAppBase, 0x2B3665..) frees released resources - textures, vertex
+// buffers and two more kinds - from four lists. An entry only the list still
+// holds (refcount [+4] == 1) counts a byte down once per draw and is
+// destroyed at 0. The game counts in draws assuming one draw per game frame;
+// re-simulated frames and catch-up frames run without a draw, so released
+// resources lingered. At a round end in the two-game test (mashing, 150 ms):
+// the old round's 32 character textures (8 MB each) were freed by draws during
+// a stall, a rollback brought them back with their countdowns, the replay and
+// a catch-up frame ran without draws, and the new round's textures were loaded
+// two draws later - the 832 MB Device Heap ran out and the allocator retried
+// forever (hang). Skipped draws now count: after N frames ran without a draw,
+// every waiting entry's countdown drops by N (the next draw destroys the ones
+// at 0).
+// A countdown at 0 is not enough: in the two-game test a second rollback
+// brought the old round's textures back once more, and the very next game
+// frame loaded the new round's textures before any draw could free the old
+// ones (hang again). Entries that reach 0 here are released right away, the
+// way the draw does it (0x2B37C3): clear the slot, drop the resource's
+// reference under the lock at 0x61DEF0, deleting destructor (vtable slot 0,
+// thiscall(1)) when it reaches 0.
+struct GcList {
+    uint32_t headRva;
+    unsigned counter;
+    unsigned resource;
+};
+constexpr GcList kGcLists[] = {
+    {0x5E2350, 0x3C, 0x38}, {0x5E23C8, 0x1C, 0x18}, {0x5E235C, 0x9C, 0x98}, {0x5E2368, 0x30, 0x2C}};
+constexpr uint32_t kGcLockRva = 0x61E0B8;
+constexpr uint32_t kRefLockRva = 0x61DEF0;
+unsigned g_gcCatchUps = 0, g_gcEntriesAdvanced = 0, g_gcReleased = 0;
+
+using DeletingDtorFn = void(__fastcall*)(void* self, void* edx, int flags);
+// Texture list entry whose RTexture has a pixel buffer ([tex+0x14], dlmalloc
+// block) of at least 1 MB.
+bool BigTexture(uint8_t* slot) {
+    __try {
+        auto tex = *reinterpret_cast<uint8_t**>(slot);
+        if (!tex) return false;
+        auto buf = *reinterpret_cast<uint32_t**>(tex + 0x14);
+        if (!buf) return false;
+        return (buf[-1] & ~7u) >= 0x100000;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void GcRelease(uint8_t* node, unsigned resOff) {
+    auto res = *reinterpret_cast<uint8_t**>(node + resOff);
+    if (!res) return;
+    *reinterpret_cast<uint8_t**>(node + resOff) = nullptr;
+    auto refLock = static_cast<CRITICAL_SECTION*>(GameRva(kRefLockRva));
+    EnterCriticalSection(refLock);
+    int32_t left = --*reinterpret_cast<int32_t*>(res + 4);
+    LeaveCriticalSection(refLock);
+    if (left == 0) {
+        auto vt = *reinterpret_cast<DeletingDtorFn**>(res);
+        vt[0](res, nullptr, 1);
+    }
+    ++g_gcReleased;
+}
+
+void GcSkippedDraws(unsigned n) {
+    if (!g_gcCatchUp) return;  // [rollback] gc_catchup=0 (default): see ReleaseAllWaitingTextures
+    // Releasing at once skips the game's grace period, in which a resource that
+    // is used again (UI elements, cached textures) is simply picked up again -
+    // releasing it made the UI flicker (reloaded the next frame). Only when the
+    // Device Heap is getting full (round ends: two rounds' textures) is it worth it.
+    // So only big textures are released at once (pixel buffer at +0x14 of at
+    // least 1 MB: the 8 MB character textures); everything else keeps the
+    // game's timing (countdowns still move on for the skipped draws).
+    if (!n) return;
+    auto lock = static_cast<CRITICAL_SECTION*>(GameRva(kGcLockRva));
+    EnterCriticalSection(lock);
+    // Diagnosis (texture list): entries waiting (refcount 1), their countdowns
+    // before this catch-up, and how many entries hold a texture at all.
+    unsigned texWaiting = 0, texTotal = 0, texMin = 255, texMax = 0, texRefMax = 0;
+    __try {
+        for (const GcList& l : kGcLists) {
+            if (!g_gcCatchUpAll && l.headRva != kGcLists[0].headRva) continue;  // [rollback] gc_catchup_all=0: textures only
+            auto node = *static_cast<uint8_t**>(GameRva(l.headRva));
+            for (int guard = 0; node && reinterpret_cast<uintptr_t>(node) != 1 && guard < 200000; ++guard) {
+                // Next entry first: releasing a resource can free this entry (the draw does the same).
+                uint8_t* next = *reinterpret_cast<uint8_t**>(node + 0x0C);
+                int32_t ref = *reinterpret_cast<int32_t*>(node + 4);
+                if (l.headRva == kGcLists[0].headRva) {
+                    ++texTotal;
+                    if ((unsigned)ref > texRefMax) texRefMax = (unsigned)ref;
+                }
+                if (ref == 1) {
+                    uint8_t& c = node[l.counter];
+                    if (l.headRva == kGcLists[0].headRva) {
+                        ++texWaiting;
+                        if (c < texMin) texMin = c;
+                        if (c > texMax) texMax = c;
+                    }
+                    if (c) {
+                        c = c > n ? (uint8_t)(c - n) : 0;
+                        ++g_gcEntriesAdvanced;
+                    }
+                    if (c == 0 && l.headRva == kGcLists[0].headRva && BigTexture(node + l.resource))
+                        GcRelease(node, l.resource);
+                }
+                node = next;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log("netplay: draw cleanup lists could not be walked (fault) - skipped-draw catch-up off for this frame");
+        }
+    }
+    LeaveCriticalSection(lock);
+    ++g_gcCatchUps;
+    static unsigned s_texLogs = 0;
+    if (texWaiting && s_texLogs++ < 150)
+        Log("netplay: draw cleanup at frame %u (%u skipped draws): textures %u listed (max refcount %u), %u waiting "
+            "with countdowns %u..%u",
+            g_frame, n, texTotal, texRefMax, texWaiting, texMin, texMax);
+}
+
+// ---- out of memory: release waiting textures --------------------------------------------------
+// The skipped-draw catch-up (GcSkippedDraws) made the HUD flicker on
+// rollbacks (win count, timer, health bar gone for a frame): released early,
+// a HUD texture the next frame would have picked up again had to be reloaded.
+// It is off by default ([rollback] gc_catchup=0). What it was for - the round
+// end where two rounds' character textures no longer fit - is handled here
+// instead, only when it happens: when a Device Heap allocation fails, the
+// allocator sleeps 100 ms and retries forever (0x2FF740 loop, Sleep returns
+// to 0x2FF758). On that Sleep every texture only the cleanup list still holds
+// is released, and the retry finds the memory.
+using SleepFn = void(WINAPI*)(DWORD);
+SleepFn g_sleep = nullptr;
+unsigned g_oomReleases = 0;
+
+void ReleaseAllWaitingTextures() {
+    auto lock = static_cast<CRITICAL_SECTION*>(GameRva(kGcLockRva));
+    unsigned before = g_gcReleased;
+    EnterCriticalSection(lock);
+    __try {
+        auto node = *static_cast<uint8_t**>(GameRva(kGcLists[0].headRva));
+        for (int guard = 0; node && reinterpret_cast<uintptr_t>(node) != 1 && guard < 200000; ++guard) {
+            uint8_t* next = *reinterpret_cast<uint8_t**>(node + 0x0C);
+            if (*reinterpret_cast<int32_t*>(node + 4) == 1) {
+                node[kGcLists[0].counter] = 0;
+                GcRelease(node, kGcLists[0].resource);
+            }
+            node = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    LeaveCriticalSection(lock);
+    if (g_oomReleases++ < 20)
+        Log("netplay: the Device Heap ran out (round end?) - released %u waiting textures so the allocation can succeed",
+            g_gcReleased - before);
+}
+
+void WINAPI Hook_Sleep(DWORD ms) {
+    static uintptr_t retryRet = reinterpret_cast<uintptr_t>(GameRva(0x2FF758));
+    if (ms == 100 && reinterpret_cast<uintptr_t>(_ReturnAddress()) == retryRet) ReleaseAllWaitingTextures();
+    g_sleep(ms);
+}
+
+// ---- HUD on frozen frames ---------------------------------------------------------------------
+// A frozen frame (stall or time-sync wait) runs no game update, only the
+// render managers' (the full per-frame update would move the fight on). The
+// battle HUD (win count, timer, health bars) is updated by the HUD manager
+// (0x0E7570, thiscall, called once per frame from 0x0E1C67), so on
+// frozen frames it was not - and those frames come in bursts around lag spikes
+// and rollbacks, where the HUD flickered. With [rollback] frozen_hud=1 the HUD
+// manager also runs on frozen frames (it only reads the fight's state).
+constexpr uint32_t kHudUpdateRva = 0x0E7570;  // (0x0E72B0 was the function before it)
+using HudUpdateFn = void(__fastcall*)(void* self, void* edx);
+HudUpdateFn g_hudUpdate = nullptr;
+void* g_hudMgr = nullptr;
+
+unsigned g_frozenHudCalls = 0;
+
+void __fastcall Hook_HudUpdate(void* self, void* edx) {
+    g_hudMgr = self;
+    g_hudUpdate(self, edx);
+}
+
+void FrozenHudUpdate() {
+    if (!g_frozenHud || !g_hudMgr || !g_hudUpdate) return;
+    g_hudUpdate(g_hudMgr, nullptr);
+    ++g_frozenHudCalls;
+}
+
+void InstallOomRelease() {
+    HookGame(kHudUpdateRva, &Hook_HudUpdate, &g_hudUpdate, "battle HUD manager update");
+    g_sleep = reinterpret_cast<SleepFn>(
+        HookIat(GetModuleHandleW(nullptr), "KERNEL32.dll", "Sleep", reinterpret_cast<void*>(&Hook_Sleep)));
+    Log("rollback: out-of-memory texture release %s", g_sleep ? "installed" : "missing (no Sleep import)");
+}
 
 // Loads the latest save at or before frame `target` and re-simulates up to
 // (not including) frame `upTo`. Returns false if netplay had to stop.
@@ -926,6 +1323,7 @@ bool NetRewind(void* app, unsigned target, unsigned upTo, const char* why) {
         return false;
     }
     g_numNetSaved -= back;  // the loaded save is the latest again
+    SaveStateCheckHeaps("right after a rollback load", from);
     NetEv(why[0] == 's' ? 'S' : 'R', upTo, target, from, back);
     g_frame = from;
     g_rewindFrom = from;
@@ -943,14 +1341,19 @@ bool NetRewind(void* app, unsigned target, unsigned upTo, const char* why) {
             NetEv('X', f);
         }
         LONGLONG l0 = FrameProfNow();
+        HudProbeSetKind(2);
+        HudProbeFrame(2);
         NetLatch(f);
         g_rsLatch += double(FrameProfNow() - l0) * ms;
         RunFrame(app, true);
+        SaveStateCheckHeaps("after a re-simulated frame", f);
         if (g_battleFinished) {
             NetStop("battle ended during re-simulation");
             return false;
         }
     }
+    GcSkippedDraws(upTo - from);  // the replayed frames had their draws when they first ran
+    if (g_spriteSkip) InvalidateCharSprites();  // sprites were not decoded during the replay
     return true;
 }
 
@@ -1002,6 +1405,7 @@ void NetModeUpdate(void* app) {
     } timer{frameStart};
 
     unsigned n = g_frame;
+    SaveStateCheckHeaps("at the start of a frame (after the previous draw)", n);
     int m = NetplayPoll(n);
     if (m >= 0) {
         LARGE_INTEGER a, b;
@@ -1033,6 +1437,21 @@ void NetModeUpdate(void* app) {
     if (syncWait || !NetplayCanAdvance(n)) {
         // Stall (or time-sync wait): frame n doesn't run this time.
         if (!syncWait) NetplayNoteStall();
+        // The other game stopped answering (closed, crashed, or left the
+        // fight): don't wait forever - end netplay for this fight, the game
+        // goes on locally.
+        static unsigned s_stallFrame = ~0u;
+        static DWORD s_stallSince = 0;
+        if (syncWait || n != s_stallFrame) {
+            s_stallFrame = syncWait ? ~0u : n;
+            s_stallSince = GetTickCount();
+        } else if (GetTickCount() - s_stallSince > 10000) {
+            Log("netplay: no input from the other game for 10 s at frame %u - netplay stops, the fight goes on locally", n);
+            s_stallFrame = ~0u;
+            NetStop("the other game stopped answering");
+            RunFrame(app, false);
+            return;
+        }
         {
             void* inputs[16];
             NetplayPumpInputs(inputs, BattleFrameInputs(inputs, 16));
@@ -1052,6 +1471,9 @@ void NetModeUpdate(void* app) {
         // managers (FrozenLateUpdate), which keeps the draw lists valid - the
         // part whose absence crashed the very first stall.
         NetEv(syncWait ? 'W' : 'S', n);  // W = time-sync freeze, S = stall
+        HudProbeSetKind(1);
+        FrozenHudUpdate();
+        HudProbeFrame(1);
         constexpr bool kStallRunsMaskedUpdate = false;
         if (kStallRunsMaskedUpdate) {
             g_netStallThisFrame = true;
@@ -1089,15 +1511,53 @@ void NetModeUpdate(void* app) {
         NetplayNoteSave(false, 0);
         NetEv('N', n);
     }
+    HudProbeSetKind(0);
+    HudProbeFrame(0);
     NetLatch(n);
     g_battleFinished = false;
     RunFrame(app, false);
+    SaveStateCheckHeaps("after a live frame", n);
     // The fight just ended (the battle mode is being torn down): nothing may
     // roll back across that.
     if (g_battleFinished) NetStop("fight finished");
 }
 
+// Netplay diagnosis: a game that stops making frames (the Device Heap ran out
+// and the allocator retries forever with Sleep(100)) logs nothing. A watchdog
+// thread notices that the mode update has not run for 3 s during a netplay
+// fight and logs what led there, once.
+volatile LONG g_modeUpdates = 0;
+DWORD WINAPI NetWatchdog(void*) {
+    LONG last = -1;
+    DWORD since = GetTickCount();
+    bool reported = false;
+    for (;;) {
+        Sleep(500);
+        LONG now = g_modeUpdates;
+        if (now != last || !g_netActive) {
+            last = now;
+            since = GetTickCount();
+            reported = false;
+            continue;
+        }
+        if (reported || GetTickCount() - since < 3000) continue;
+        reported = true;
+        Log("netplay: WATCHDOG - no game frame for 3 s at netplay frame %u (%s); the game looks stuck", g_frame,
+            g_inResim ? "re-simulating" : "live");
+        SaveStateLogHeapUse();
+        DumpNetEvents();
+    }
+}
+
 void __fastcall Hook_ModeUpdate(void* self, void* edx) {
+    static unsigned s_hudReport = 0;
+    if (g_netActive && ++s_hudReport % 600 == 0) HudProbeReport();
+    InterlockedIncrement(&g_modeUpdates);
+    static bool s_watch = false;
+    if (!s_watch && NetplayEnabled()) {
+        s_watch = true;
+        CloseHandle(CreateThread(nullptr, 0, NetWatchdog, nullptr, 0, nullptr));
+    }
     g_netStalled = false;
     if (NetplayEnabled() && !g_active && BattleCurrent()) {
         LONGLONG t0 = FrameProfNow();
@@ -1107,8 +1567,11 @@ void __fastcall Hook_ModeUpdate(void* self, void* edx) {
         // the screen shows one frame twice instead of the fight slowing down.
         if (g_netActive && !g_netStalled && !NetplayTimeSyncSlowing() && BattleCurrent() && PacingFrameBehind()) {
             NetEv('C', g_frame);
+            HudProbeSetKind(3);
             Hook_AppLate(self, nullptr, g_lastLateArg);  // this frame's v8 (appUpdate runs the next one's)
+            HudProbeSetKind(0);
             NetModeUpdate(self);
+            GcSkippedDraws(1);  // two game frames, one draw
             PacingConsumeFrame();
             NetplayNoteCatchUp();
         }
@@ -1206,6 +1669,7 @@ volatile LONG g_inSoundPick = 0;
 uintptr_t g_soundPickRet = 0;
 unsigned g_soundPicksRedirected = 0;
 unsigned g_effectDrawsRedirected = 0;
+unsigned g_stageDrawsRedirected = 0;
 unsigned g_displayDrawsRedirected = 0;
 
 __declspec(naked) void Thunk_SoundPick() {
@@ -1250,6 +1714,66 @@ constexpr unsigned kCharBytes = 0x2C00;
 constexpr int kCharRing = 64;
 uintptr_t g_charObj[2] = {};
 void* g_charBattle = nullptr;
+
+// ---- replays skip the characters' sprite pixel work ------------------------------------------
+// Profile of replays (GameApp::v8): ~75% of the time was one memset in
+// 0x2ACF70, the pixel fill of a sprite texture, reached from a character's
+// animation player (LCharacter slot 14 -> player at char+0xC8, 0x26F110 ->
+// RANI loader 0x8BAE0 -> 0x8BEC0 -> 0x2ACF70). Pixels are only seen when a
+// frame is drawn; replayed frames are not. During a replay the fill is
+// skipped for the two characters' players (their caches and return values
+// run as usual), and after the replay their sprite caches (frame per slot at
+// +0x898, slot count at +0x845) are marked empty, so the next live frame
+// decodes the current sprite again - the picture is never stale.
+constexpr uint32_t kAnimUpdateRva = 0x26F110;  // thiscall(player) -> al
+constexpr uint32_t kTexFillRva = 0x2ACF70;     // ecx, edx, 1 stack arg (caller cleans); result unused
+constexpr unsigned kPlayerOff = 0xC8;
+using AnimUpdateFn = char(__fastcall*)(void* self, void* edx);
+AnimUpdateFn g_animUpdate = nullptr;
+void* g_texFillOrig = nullptr;
+volatile LONG g_skipPixels = 0;
+unsigned g_pixelFillsSkipped = 0, g_spriteCachesReset = 0;
+
+char __fastcall Hook_AnimUpdate(void* self, void* edx) {
+    auto p = reinterpret_cast<uintptr_t>(self);
+    bool skip = g_spriteSkip && g_inResim && g_netActive && g_charObj[0] &&
+                (p == g_charObj[0] + kPlayerOff || p == g_charObj[1] + kPlayerOff);
+    if (!skip) return g_animUpdate(self, edx);
+    ++g_skipPixels;
+    char r = g_animUpdate(self, edx);
+    --g_skipPixels;
+    return r;
+}
+
+__declspec(naked) void Thunk_TexFill() {
+    __asm {
+        cmp g_skipPixels, 0
+        jne skip_fill
+        jmp dword ptr [g_texFillOrig]
+    skip_fill:
+        inc g_pixelFillsSkipped
+        ret
+    }
+}
+
+void InstallSpriteSkip() {
+    HookGame(kAnimUpdateRva, &Hook_AnimUpdate, &g_animUpdate, "animation player update (replays: no sprite pixels)");
+    HookGame(kTexFillRva, reinterpret_cast<void*>(&Thunk_TexFill), &g_texFillOrig, "sprite texture fill");
+}
+
+void InvalidateCharSprites() {
+    for (uintptr_t c : g_charObj) {
+        if (!c) continue;
+        __try {
+            auto p = reinterpret_cast<uint8_t*>(c + kPlayerOff);
+            unsigned n = p[0x845];
+            if (n > 16) n = 16;
+            for (unsigned s = 0; s < n; ++s) *reinterpret_cast<uint16_t*>(p + 0x898 + s * 2) = 0xFFFF;
+            ++g_spriteCachesReset;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
 uint32_t g_charSnap[kCharRing][2][kCharBytes / 4];
 unsigned g_charSnapFrame[kCharRing];
 Arena g_arenas[8];
@@ -1266,19 +1790,100 @@ uint32_t NormalizePtr(uint32_t v) {
     return v;
 }
 
+// Hardware write watchpoint (DR0) on one character field, main thread: logs
+// the writing code and its callers (first 20 writes).
+volatile LONG g_watchHits = 0;
+uintptr_t g_watchAddr = 0;
+
+LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* c = ep->ContextRecord;
+    if (!(c->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    c->Dr6 = 0;
+    if (*reinterpret_cast<uint32_t*>(g_watchAddr) == 0) return EXCEPTION_CONTINUE_EXECUTION;  // resets: not interesting
+    if (InterlockedIncrement(&g_watchHits) <= 30) {
+        static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        char chain[200] = "";
+        int n = 0;
+        uintptr_t* sp = reinterpret_cast<uintptr_t*>(c->Esp);
+        __try {
+            for (int i = 0; i < 400 && n < 6; ++i) {
+                uintptr_t v = sp[i];
+                if (v > base + 0x1000 && v < base + 0x44E000) {
+                    wsprintfA(chain + lstrlenA(chain), " < %06X", (unsigned)(v - base));
+                    ++n;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        Log("netplay: watch - char field +0x24B4 written by %06X (now %08X), frame %u%s", (unsigned)(c->Eip - base),
+            *reinterpret_cast<uint32_t*>(g_watchAddr), g_frame, chain);
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void SetCharWatch(uintptr_t addr) {
+    static PVOID s_handler = nullptr;
+    if (!s_handler) s_handler = AddVectoredExceptionHandler(1, WatchHandler);
+    g_watchAddr = addr;
+    g_watchHits = 0;
+    CONTEXT c = {};
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    HANDLE th = GetCurrentThread();
+    if (!GetThreadContext(th, &c)) return;
+    c.Dr0 = addr;
+    c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1 | (1 << 16) | (3 << 18);  // L0, write, 4 bytes
+    BOOL ok = SetThreadContext(th, &c);
+    Log("netplay: hardware watch on %08X (char +0x24B4) %s", (unsigned)addr, ok ? "set" : "FAILED");
+}
+
+// True if obj's class (MSVC RTTI: vtable[-1] -> complete object locator,
+// +0x0C -> type descriptor, name at +0x08) is an "LCharacter_..." class.
+bool IsCharacterObject(uintptr_t obj) {
+    static uintptr_t s_yes[8], s_no[64];
+    static int s_nYes = 0, s_nNo = 0;
+    __try {
+        uintptr_t vt = *reinterpret_cast<uintptr_t*>(obj);
+        for (int i = 0; i < s_nYes; ++i)
+            if (s_yes[i] == vt) return true;
+        for (int i = 0; i < s_nNo; ++i)
+            if (s_no[i] == vt) return false;
+        uintptr_t col = *reinterpret_cast<uintptr_t*>(vt - 4);
+        uintptr_t td = *reinterpret_cast<uintptr_t*>(col + 0x0C);
+        const char* name = reinterpret_cast<const char*>(td + 8);
+        bool yes = strncmp(name, ".?AVLCharacter_", 15) == 0;
+        if (yes && s_nYes < 8) s_yes[s_nYes++] = vt;
+        if (!yes && s_nNo < 64) s_no[s_nNo++] = vt;
+        return yes;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uintptr_t g_charCand[2] = {};
+
+// Netplay: an object made a display draw (0x22F30C) - if it is a character,
+// remember it (the trace needs both characters).
+void NoteCharCandidate(uintptr_t obj) {
+    if (g_charObj[0] || !obj || !IsCharacterObject(obj)) return;
+    if (g_charCand[0] == obj || g_charCand[1] == obj) return;
+    if (!g_charCand[0]) {
+        g_charCand[0] = obj;
+        return;
+    }
+    g_charCand[1] = obj;
+}
+
 void CaptureCharObjects(unsigned callsSeen) {
+    (void)callsSeen;
     void* battle = BattleCurrent();
     if (battle != g_charBattle) {
         g_charBattle = battle;
         g_charObj[0] = g_charObj[1] = 0;
+        g_charCand[0] = g_charCand[1] = 0;
     }
-    if (g_charObj[0] || callsSeen < 2) return;
-    uintptr_t found[2] = {};
-    int n = 0;
-    unsigned m = callsSeen < (unsigned)kMaxCalls ? callsSeen : (unsigned)kMaxCalls;
-    for (unsigned i = 0; i < m && n < 2; ++i)
-        if (g_calls[i].ret == 0x22F30C && g_calls[i].esi) found[n++] = g_calls[i].esi;
-    if (n < 2 || found[0] == found[1]) return;
+    if (g_charObj[0] || !g_charCand[0] || !g_charCand[1]) return;
+    uintptr_t found[2] = {g_charCand[0], g_charCand[1]};
     // Same order in both games: by vtable (the character class), then address offset.
     if (VtableRva(found[0]) > VtableRva(found[1])) {
         uintptr_t t = found[0];
@@ -1287,6 +1892,8 @@ void CaptureCharObjects(unsigned callsSeen) {
     }
     g_charObj[0] = found[0];
     g_charObj[1] = found[1];
+    // SetCharWatch(found[0] + 0x24B4): hardware watchpoint used in the desync hunt - off (an
+    // exception on every write of that field, replays included)
     Log("netplay: character objects %08X (vtable %06X) and %08X (vtable %06X) - fingerprinted every frame",
         (unsigned)found[0], VtableRva(found[0]), (unsigned)found[1], VtableRva(found[1]));
 }
@@ -1371,6 +1978,7 @@ uintptr_t RollbackRngRedirect(uintptr_t obj, uintptr_t callerEsi, uint32_t retRv
     // trail byte char+0x916 differed at frame 159, the fight's random sequence
     // a few seconds later). They go to the private generator.
     if (obj && g_netActive && retRva == 0x22F30C) {
+        NoteCharCandidate(callerEsi);  // the character trace finds the characters here
         uintptr_t alt = SoundRngFor(obj);
         if (alt) {
             ++g_displayDrawsRedirected;
@@ -1395,6 +2003,23 @@ uintptr_t RollbackRngRedirect(uintptr_t obj, uintptr_t callerEsi, uint32_t retRv
         if (alt) {
             ++g_effectDrawsRedirected;
             return alt;
+        }
+    }
+    // Netplay: stage props (LStgobj_*: mini UFOs, police car, cat, ...; their
+    // code is 0x253000..0x266000) draw from the fight's generator, but the game
+    // updates them in an order that depends on their heap addresses, which
+    // differ between the two games. Same draws, handed to different props: a
+    // 1-in-256 roll at frame 141 started a different UFO in each game and the
+    // fight's random sequence split (two-game test, fight 2). Props are scenery,
+    // so their draws go to the private generator.
+    if (obj && g_netActive) {
+        uint32_t who = (retRva == 0x34F670 && g_rangeCaller) ? g_rangeCaller : retRva;
+        if (who >= 0x253000 && who < 0x266000) {
+            uintptr_t alt = SoundRngFor(obj);
+            if (alt) {
+                ++g_stageDrawsRedirected;
+                return alt;
+            }
         }
     }
     if (!obj || BattleInStep()) return 0;
@@ -1432,11 +2057,19 @@ uintptr_t RollbackRngRedirect(uintptr_t obj, uintptr_t callerEsi, uint32_t retRv
 }
 
 void RollbackLogResimProfile() {
-    if (g_soundPicksRedirected || g_effectDrawsRedirected || g_displayDrawsRedirected)
-        Log("  private generator: %u sound variant picks, %u effect-object draws, %u display draws (kept off the "
-            "fight's sequence)",
-            g_soundPicksRedirected, g_effectDrawsRedirected, g_displayDrawsRedirected);
-    g_soundPicksRedirected = g_effectDrawsRedirected = g_displayDrawsRedirected = 0;
+    if (g_soundPicksRedirected || g_effectDrawsRedirected || g_displayDrawsRedirected || g_stageDrawsRedirected)
+        Log("  private generator: %u sound variant picks, %u effect-object draws, %u display draws, %u stage-prop "
+            "draws (kept off the fight's sequence)",
+            g_soundPicksRedirected, g_effectDrawsRedirected, g_displayDrawsRedirected, g_stageDrawsRedirected);
+    g_soundPicksRedirected = g_effectDrawsRedirected = g_displayDrawsRedirected = g_stageDrawsRedirected = 0;
+    if (g_pixelFillsSkipped || g_spriteCachesReset)
+        Log("  replays: %u sprite pixel fills skipped, %u character sprite caches reset", g_pixelFillsSkipped,
+            g_spriteCachesReset);
+    g_pixelFillsSkipped = g_spriteCachesReset = 0;
+    if (g_gcCatchUps)
+        Log("  draw cleanup: %u catch-ups for frames run without a draw, %u waiting resources moved on, %u released at once", g_gcCatchUps,
+            g_gcEntriesAdvanced, g_gcReleased);
+    g_gcCatchUps = g_gcEntriesAdvanced = g_gcReleased = 0;
     if (!g_rsN && !g_rsLoads) return;
     double n = g_rsN ? g_rsN : 1;
     Log("  re-simulated frames (%u, after %u loads avg %.2f ms): per frame - input latch %.3f, game update v7 %.3f "

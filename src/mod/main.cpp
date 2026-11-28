@@ -6,6 +6,7 @@
 #include "frameprof.h"
 #include "locktrack.h"
 #include "macro.h"
+#include "window.h"
 #include "netplay.h"
 #include "overlay.h"
 #include "version.h"
@@ -202,6 +203,7 @@ BOOL WINAPI Hook_SwapBuffers(HDC dc) {
         return g_realSwapBuffers(dc);
     }
     LONGLONG t0 = FrameProfNow();
+    WindowOnFrame(dc);
     OnFrame();
     PacingOnFrame();
     OverlayDraw(dc);
@@ -238,6 +240,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_game = GetModuleHandleW(nullptr);
     Log("%s v%s loaded. game.exe base = %p (static base 0x00400000)", kModName, kModVersion, g_game);
     OverlayInstall(ini);
+    WindowInstall(ini);
 
     // Every address in rva.h belongs to one game build: on any other build,
     // install nothing but the on-screen warning.

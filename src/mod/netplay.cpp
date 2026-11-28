@@ -1,6 +1,8 @@
 #include "netplay.h"
 
 #include <windows.h>
+#include <intrin.h>
+#include <math.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdint.h>
@@ -39,6 +41,11 @@ int g_delay = 2;         // input delay (frames)
 int g_latencyMs = 60;    // simulated one-way latency
 int g_jitterMs = 10;     // + random 0..jitter per packet
 int g_lossPct = 2;       // packets dropped (%)
+bool g_udpSim = false;   // [netplay] udp_sim: mode 2 also delays/drops arriving packets as above
+int g_spikeMs = 0;       // [netplay] sim_spike_ms: extra latency during a spike (0 = no spikes)
+int g_spikeEveryS = 10;  // [netplay] sim_spike_every_s: one spike this often
+int g_spikeLenMs = 500;  // [netplay] sim_spike_length_ms: how long each spike lasts
+unsigned g_spikePackets = 0;  // packets that got the spike's extra latency
 int g_remoteSource = 0;  // simulated opponent's input: 0 echo of P1, 1 P2's controller
 int g_echoFrames = 30;   // echo: P2 repeats P1's input from this many frames ago
 bool g_padCheck = true;  // [netplay] pad_check: log XInput vs received input
@@ -105,15 +112,24 @@ LinkPacket g_link[2][kLinkSlots];
 unsigned g_sent = 0, g_lost = 0;
 
 void LinkSend(int dir, const uint8_t* data, int len) {
-    ++g_sent;
+    if (g_mode != 2) ++g_sent;  // UDP counts its sends in Send(); here it only delays arrivals
     if ((int)(Rand() % 100) < g_lossPct) {
         ++g_lost;
         return;
     }
+    double now = NowMs();
+    double extra = 0;
+    // Spikes: for sim_spike_length_ms out of every sim_spike_every_s seconds,
+    // packets get sim_spike_ms more latency (a congested or wobbly connection).
+    if (g_spikeMs > 0 && g_spikeEveryS > 0 && fmod(now, g_spikeEveryS * 1000.0) < g_spikeLenMs) {
+        extra = g_spikeMs;
+        ++g_spikePackets;
+    }
     for (LinkPacket& p : g_link[dir]) {
         if (p.used) continue;
         p.used = true;
-        p.at = NowMs() + g_latencyMs + (g_jitterMs > 0 ? (double)(Rand() % (unsigned)(g_jitterMs * 100)) / 100.0 : 0);
+        p.at = now + g_latencyMs + extra +
+               (g_jitterMs > 0 ? (double)(Rand() % (unsigned)(g_jitterMs * 100)) / 100.0 : 0);
         p.len = len;
         memcpy(p.data, data, len);
         return;
@@ -190,14 +206,21 @@ int Recv(uint8_t* out) {
     uint8_t buf[2048];
     for (;;) {
         int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
-        if (n <= 1) return 0;  // nothing waiting (or an error such as "port unreachable")
+        if (n <= 1) break;  // nothing waiting (or an error such as "port unreachable")
         if (buf[0] != (uint8_t)g_fightId) {
             ++g_udpDropped;
             continue;
         }
-        memcpy(out, buf + 1, n - 1);
-        return n - 1;
+        if (!g_udpSim) {
+            memcpy(out, buf + 1, n - 1);
+            return n - 1;
+        }
+        // udp_sim: arriving packets wait in the simulated link (latency,
+        // jitter, loss, spikes) before the netplay code sees them. Each game
+        // delays what it receives, so the round trip is twice sim_latency_ms.
+        if (n - 1 <= kMaxPacket) LinkSend(1, buf + 1, n - 1);
     }
+    return g_udpSim ? LinkRecv(1, out) : 0;
 }
 
 // ---- packets ---------------------------------------------------------------------------------
@@ -278,6 +301,7 @@ int g_remoteTop = -1;  // highest contiguous confirmed remote frame
 In g_used[kRingIn];    // remote input the latest latch of each frame used
 int g_usedTop = -1;
 int g_peerAck = -1;    // highest frame of ours the other side confirmed
+DWORD g_lingerUntil = 0;  // after a fight: resend our last inputs until then (NetplayOnFrame)
 In g_localState;       // local device state (last event, canonical)
 In g_p2State;          // P2's controller on this machine (simulated opponent, source 1)
 int g_latch = -1;
@@ -452,7 +476,25 @@ unsigned g_prevSubstituted = 0;
 unsigned g_multiPops = 0, g_taps = 0;  // frames with more than one queued event; taps kept
 unsigned g_blockedPops = 0;            // reads of the players' queues from outside the latch
 
+DWORD g_mainTid = 0;  // render/main thread (set when a fight session starts)
+unsigned g_mainPadReads = 0;
+
 void __fastcall Hook_PadRead(void* self, void* edx, void* out, void* prev) {
+    // The fight itself reading a player's controller directly (main thread):
+    // that bypasses the input delay - the local player's press showed up 2
+    // frames early in one game only (two-game test, frame 650). It gets the
+    // latched state the fight runs on instead.
+    // (Reverted: the only such caller is the regular poll 0x2C273D, which runs
+    // on the main thread inside appUpdate - not a separate reader.)
+    if (false && g_session && GetCurrentThreadId() == g_mainTid && (self == g_localIn || self == g_remoteIn)) {
+        memcpy(out, static_cast<uint8_t*>(self) + kCurStateOffset, kStateBytes);
+        if (g_mainPadReads++ < 8) {
+            static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            Log("netplay: the game read the %s player's controller directly (from 0x%06X) - given the latched input",
+                self == g_localIn ? "local" : "remote", (unsigned)(reinterpret_cast<uintptr_t>(_ReturnAddress()) - base));
+        }
+        return;
+    }
     if (g_session && prev == static_cast<uint8_t*>(self) + kCurStateOffset &&
         (self == g_localIn || self == g_remoteIn)) {
         uint8_t copy[kStateBytes];
@@ -466,6 +508,29 @@ void __fastcall Hook_PadRead(void* self, void* edx, void* out, void* prev) {
     g_padRead(self, edx, out, prev);
 }
 
+// ---- direct device checks ----------------------------------------------------------------------
+// The character's input (0x670910, and the pressed/released helpers 0x671D90 /
+// 0x671F80) ORs two things: the buttons in the RInput's state at +0x1B4 (the
+// delayed, exchanged input) and a direct look at the controller's / keyboard's
+// live key table (0x6CC2B0 - bytes at +0x3E7 held, +0x4B6 pressed), reached
+// through RInput vfunc 13 (+0x34, thiscall(this, out), ret 4). That second
+// part skips the input delay: in the two-game test the owner's character saw
+// a press 2 frames before the other game did (first desync). The game's own
+// online input class (RNetInput, slot 13 = 0x13E7D0) returns nothing here, so
+// during a netplay fight the two players' inputs do the same.
+constexpr uint32_t kDeviceLookup = 0x300E40;  // RDefaultInput vfunc 13
+using DeviceLookupFn = void**(__fastcall*)(void* self, void* edx, void** out);
+DeviceLookupFn g_deviceLookup = nullptr;
+unsigned g_deviceLookupsBlocked = 0;
+
+void** __fastcall Hook_DeviceLookup(void* self, void* edx, void** out) {
+    if (g_session && (self == g_localIn || self == g_remoteIn)) {
+        if (g_deviceLookupsBlocked++ == 0) Log("netplay: direct controller checks off for the two players (as online)");
+        *out = nullptr;
+        return out;
+    }
+    return g_deviceLookup(self, edx, out);
+}
 
 In Predict(int f) {
     if (f <= g_remoteTop) return g_remote[f % kRingIn];
@@ -525,6 +590,8 @@ void LogStats(const char* when) {
         Log("netplay %s: time sync - frames ahead here %.1f, other side %.1f; %u frames frozen to let it catch up | "
             "checksums matched %u, desyncs %u",
             when, g_lastLocalAdv, g_remoteAdv, g_syncWaits, g_ckMatched, g_ckDesyncs);
+    if (g_spikePackets) Log("netplay %s: %u arriving packets got the spike latency", when, g_spikePackets);
+    g_spikePackets = 0;
     g_syncWaits = 0;
     g_saves = g_workFrames = g_workOverBudget = g_catchUps = 0;
     RollbackLogResimProfile();
@@ -547,6 +614,10 @@ void NetplayInstall(const wchar_t* ini) {
     g_latencyMs = GetPrivateProfileIntW(L"netplay", L"sim_latency_ms", 60, ini);
     g_jitterMs = GetPrivateProfileIntW(L"netplay", L"sim_jitter_ms", 10, ini);
     g_lossPct = GetPrivateProfileIntW(L"netplay", L"sim_loss_percent", 2, ini);
+    g_udpSim = GetPrivateProfileIntW(L"netplay", L"udp_sim", 0, ini) != 0;
+    g_spikeMs = GetPrivateProfileIntW(L"netplay", L"sim_spike_ms", 0, ini);
+    g_spikeEveryS = GetPrivateProfileIntW(L"netplay", L"sim_spike_every_s", 10, ini);
+    g_spikeLenMs = GetPrivateProfileIntW(L"netplay", L"sim_spike_length_ms", 500, ini);
     g_remoteSource = GetPrivateProfileIntW(L"netplay", L"sim_opponent", 0, ini);
     g_echoFrames = GetPrivateProfileIntW(L"netplay", L"sim_echo_frames", 30, ini);
     g_padCheck = GetPrivateProfileIntW(L"netplay", L"pad_check", 1, ini) != 0;
@@ -566,6 +637,8 @@ void NetplayInstall(const wchar_t* ini) {
         lstrcpynA(g_remoteHost, a, sizeof(g_remoteHost));
     }
     if (g_mode != 0) HookGame(kPadRead, &Hook_PadRead, &g_padRead, "RDefaultInput::v12 (device read)");
+    if (g_mode != 0)
+        HookGame(kDeviceLookup, &Hook_DeviceLookup, &g_deviceLookup, "RDefaultInput::v13 (device lookup)");
     if (g_mode == 1)
         Log("netplay: simulated opponent - delay %d f, one-way latency %d ms + jitter up to %d ms, %d%% loss; P2 %s",
             g_delay, g_latencyMs, g_jitterMs, g_lossPct,
@@ -575,6 +648,13 @@ void NetplayInstall(const wchar_t* ini) {
         Log("netplay: UDP %s - this copy plays P%d (%s), port %d, other side %s:%d, delay %d f", ok ? "ready" : "FAILED",
             g_side, g_localSource == 1 ? "echoing the other player's input" : "from this PC's controller", g_localPort,
             g_remoteHost, g_remotePort, g_delay);
+        if (g_udpSim)
+            Log("netplay: udp_sim on - arriving packets wait %d ms + jitter up to %d ms (round trip ~%d ms with the "
+                "other side's), %d%% dropped; spikes %s",
+                g_latencyMs, g_jitterMs, 2 * g_latencyMs, g_lossPct,
+                g_spikeMs > 0 ? "on" : "off");
+        if (g_udpSim && g_spikeMs > 0)
+            Log("netplay: spikes - +%d ms for %d ms every %d s", g_spikeMs, g_spikeLenMs, g_spikeEveryS);
     }
 }
 
@@ -607,6 +687,32 @@ void NetplayOnNewBattle() {
 void NetplayOnFrame() {
     if (g_mode != 2 || g_session) return;
     Seed();
+    // After a fight: resend our last inputs until the other side has them all.
+    if (g_lingerUntil && (int)(GetTickCount() - g_lingerUntil) < 0) {
+        uint8_t pkt[kMaxPacket];
+        int len;
+        while ((len = Recv(pkt)) > 0) {
+            if (pkt[0] == kPktInput && len >= 10) {
+                int ack;
+                memcpy(&ack, pkt + 6, 4);
+                if (ack > g_peerAck) g_peerAck = ack;
+            } else if (pkt[0] == kPktPing && len >= 9) {
+                pkt[0] = kPktPong;
+                Send(pkt, 9);
+            }
+        }
+        if (g_peerAck >= g_localTop) {
+            Log("netplay: the other game has all our inputs of the finished fight");
+            g_lingerUntil = 0;
+            return;
+        }
+        len = WriteInputs(pkt, g_local, g_peerAck + 1, g_localTop, g_remoteTop);
+        Send(pkt, len);
+    } else if (g_lingerUntil) {
+        Log("netplay: stopped resending the finished fight's inputs (the other game confirmed up to frame %d of %d)",
+            g_peerAck, g_localTop);
+        g_lingerUntil = 0;
+    }
 }
 
 void NetplayNoteChecksum(unsigned frame, uint32_t value, uint32_t charHash) {
@@ -626,6 +732,7 @@ float NetplayPingMs() { return g_ping; }
 int NetplayDelay() { return g_delay; }
 
 bool NetplayBeginFight() {
+    g_lingerUntil = 0;  // a new fight: stop resending the previous one
     void *p1, *p2;
     int s1, s2;
     ResolvePlayers(&p1, &p2, &s1, &s2);
@@ -644,6 +751,7 @@ bool NetplayBeginFight() {
         s2 = ts;
     }
     ++g_fightId;
+    g_mainTid = GetCurrentThreadId();
     memset(g_ck, 0, sizeof(g_ck));
     for (Ck& c : g_ck) c.frame = -1;
     g_ckMatched = g_ckDesyncs = 0;
@@ -695,6 +803,10 @@ void NetplayEndFight(const char* why) {
             g_ckDesyncs ? " (see the first DESYNC line above)" : "");
     g_session = false;
     g_localIn = g_remoteIn = g_localQ = g_remoteQ = nullptr;
+    // The other game may still be a few frames short of the end and need our
+    // last inputs - if their packets were lost, it waited forever (two-game
+    // test, fight 4). Keep resending them for a while (NetplayOnFrame).
+    if (g_mode == 2) g_lingerUntil = GetTickCount() + 4000;
 }
 
 int NetplayPoll(unsigned nextFrame) {
@@ -763,7 +875,17 @@ bool NetplayShouldWait(unsigned frame) {
 
 bool NetplayTimeSyncSlowing() { return g_session && g_stretching; }
 
-bool NetplayCanAdvance(unsigned frame) { return !g_session || (int)frame <= g_remoteTop + kMaxAhead; }
+// The first frames of a fight never run on a predicted input: at frame 9 the
+// game creates its worker threads suspended (0x29D401) and starts them later;
+// a rollback across that frame created them again and left the first set
+// suspended for good - one game then hung in the fight teardown waiting for
+// them (two-game test). Nothing the players do matters this early.
+constexpr int kConfirmedOnlyFrames = 16;
+bool NetplayCanAdvance(unsigned frame) {
+    if (!g_session) return true;
+    if ((int)frame < kConfirmedOnlyFrames) return (int)frame <= g_remoteTop;
+    return (int)frame <= g_remoteTop + kMaxAhead;
+}
 
 void NetplayPumpInputs(void* const* inputs, int numInputs) {
     if (!g_session) return;

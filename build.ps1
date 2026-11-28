@@ -1,4 +1,4 @@
-﻿# Builds build\winmm.dll (32-bit) with MSVC. Pass -Install to copy it into game\.
+# Builds build\winmm.dll (32-bit) with MSVC. Pass -Install to copy it into game\.
 param([switch] $Install, [switch] $Debug)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $sources = @(
     'src\proxy\proxy.cpp', 'src\proxy\winmm_forwards.cpp',
     'src\mod\main.cpp', 'src\mod\log.cpp', 'src\mod\iat.cpp', 'src\mod\winmm_wraps.cpp',
-    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp', 'src\mod\savestate.cpp', 'src\mod\crashlog.cpp', 'src\mod\allocprof.cpp', 'src\mod\latency.cpp', 'src\mod\pacing.cpp', 'src\mod\audio.cpp', 'src\mod\gljournal.cpp', 'src\mod\stability.cpp', 'src\mod\taskgate.cpp', 'src\mod\texbackup.cpp', 'src\mod\glstate.cpp', 'src\mod\bufbackup.cpp', 'src\mod\determinism.cpp', 'src\mod\clockprobe.cpp', 'src\mod\arena.cpp', 'src\mod\snap2.cpp', 'src\mod\rollback.cpp', 'src\mod\overlay.cpp', 'src\mod\netplay.cpp', 'src\mod\locktrack.cpp', 'src\mod\macro.cpp'
+    'src\mod\hooks.cpp', 'src\mod\probes.cpp', 'src\mod\battle.cpp', 'src\mod\memscan.cpp', 'src\mod\savestate.cpp', 'src\mod\crashlog.cpp', 'src\mod\allocprof.cpp', 'src\mod\latency.cpp', 'src\mod\pacing.cpp', 'src\mod\audio.cpp', 'src\mod\gljournal.cpp', 'src\mod\stability.cpp', 'src\mod\taskgate.cpp', 'src\mod\texbackup.cpp', 'src\mod\glstate.cpp', 'src\mod\bufbackup.cpp', 'src\mod\determinism.cpp', 'src\mod\clockprobe.cpp', 'src\mod\arena.cpp', 'src\mod\snap2.cpp', 'src\mod\rollback.cpp', 'src\mod\overlay.cpp', 'src\mod\netplay.cpp', 'src\mod\locktrack.cpp', 'src\mod\macro.cpp', 'src\mod\window.cpp', 'src\mod\hudprobe.cpp'
 ) | ForEach-Object { "`"$(Join-Path $root $_)`"" }
 
 $opt = if ($Debug) { '/Od /Zi' } else { '/O2 /Zi' }
