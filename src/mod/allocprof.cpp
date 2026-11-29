@@ -15,6 +15,9 @@
 #include "stability.h"
 
 namespace mod {
+void NoteHeap(void* heap);  // below: remembers the four game heaps by id
+void PreAllocRelease(void* heap, size_t size, size_t align);  // below
+void ReleaseAllWaitingTexturesFor(size_t size);              // rollback.cpp
 namespace {
 
 // ---- game allocator entry points -------------------------------------------
@@ -352,8 +355,11 @@ bool DoubleFree(void* heap, void* p) {
     }
     return true;
 }
+int HeapId(void* heap) { return *reinterpret_cast<int*>(static_cast<BYTE*>(heap) + 0x30); }
+constexpr int kBgmHeapId = 2;  // music tracks: logged in and out of netplay
+
 void NoteBigAlloc(void* heap, size_t size, void* r) {
-    if (size < 0x100000 || !NetplaySessionActive()) return;
+    if (size < 0x100000 || (!NetplaySessionActive() && HeapId(heap) != kBgmHeapId)) return;
     LONG n = InterlockedIncrement(&g_bigAllocs);
     EnterCriticalSection(&g_lock);
     if (r && g_numBigLive < 512) g_bigLive[g_numBigLive++] = r;
@@ -381,8 +387,8 @@ void NoteOutOfMemory(void* heap, size_t size) {
         RollbackInResim() ? "re-simulating" : "live", chain);
     if (NetplaySessionActive()) RollbackDumpEvents();
 }
-void NoteBigFree(void* p) {
-    if (!p || !NetplaySessionActive()) return;
+void NoteBigFree(void* heap, void* p) {
+    if (!p || (!NetplaySessionActive() && HeapId(heap) != kBgmHeapId)) return;
     bool found = false;
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < g_numBigLive; ++i)
@@ -403,9 +409,18 @@ void NoteBigFree(void* p) {
     if (n <= 400) {
         char chain[160];
         ChainText(chain, sizeof(chain));
-        Log("heap: big free #%ld: %p, netplay frame %u %s, %d big blocks live | %s", n, p, RollbackCurrentFrame(),
-            RollbackInResim() ? "(re-simulating)" : "(live)", live, chain);
+        Log("heap: big free #%ld: %u KB in heap %d at %p, netplay frame %u %s, %d big blocks live | %s", n,
+            chunk >> 10, HeapId(heap), p, RollbackCurrentFrame(), RollbackInResim() ? "(re-simulating)" : "(live)",
+            live, chain);
     }
+}
+
+// The request in progress on this thread: the allocator never returns null
+// (it retries forever), so the Sleep hook in the retry loop reports it.
+thread_local void* t_allocHeap = nullptr;
+thread_local size_t t_allocSize = 0;
+void NoteAllocRetryImpl() {
+    if (t_allocHeap) NoteOutOfMemory(t_allocHeap, t_allocSize);
 }
 
 void* __fastcall Hook_HeapAlloc(void* heap, int edx, size_t size, size_t align) {
@@ -414,7 +429,12 @@ void* __fastcall Hook_HeapAlloc(void* heap, int edx, size_t size, size_t align) 
         return PrivAlloc(size, align);
     }
     NoteForeign(heap, "alloc", size, _ReturnAddress());
+    NoteHeap(heap);
+    PreAllocRelease(heap, size, align);
+    t_allocHeap = heap;
+    t_allocSize = size;
     void* r = g_heapAlloc(heap, edx, size, align);
+    t_allocHeap = nullptr;
     if (!r && size) NoteOutOfMemory(heap, size);
     NoteBigAlloc(heap, size, r);
     NoteHighWater(heap, r, size);
@@ -429,7 +449,7 @@ void __fastcall Hook_HeapFree(void* heap, int edx, void* p) {
     }
     if (DoubleFree(heap, p)) return;
     if (p) NoteForeign(heap, "free", 0, _ReturnAddress());
-    NoteBigFree(p);
+    NoteBigFree(heap, p);
     if (heap == g_mainHeap) RecordFree(p, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     g_heapFree(heap, edx, p);
 }
@@ -484,6 +504,8 @@ void FindDataSection() {
 void Report();
 
 }  // namespace
+
+void AllocProfNoteRetry() { NoteAllocRetryImpl(); }
 
 void AllocProfInstall() {
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -566,6 +588,110 @@ uintptr_t HeapHighWater(void* heap) {
         if (h.heap == heap) return h.hw;
     }
     return 0;
+}
+
+// Soak-test check: how full each game heap is (walks its dlmalloc chunks).
+// The "big blocks live" count in the big alloc/free lines drifts upward in
+// netplay (blocks allocated in a rewound frame vanish with the restore, never
+// freed), so it can't show a leak; this can.
+void* g_heapById[4];
+void NoteHeap(void* heap) {
+    int id = HeapId(heap);
+    if (id >= 0 && id < 4) g_heapById[id] = heap;
+}
+static const char* const kHeapNames[4] = {"Main", "Device", "BGM", "Anime"};
+bool WalkHeap(void* heap, unsigned* usedKb, unsigned* freeKb, unsigned* topKb, unsigned* largestFreeKb, unsigned* sizeKb) {
+    __try {
+        BYTE* h = static_cast<BYTE*>(heap);
+        uintptr_t m = *reinterpret_cast<uintptr_t*>(h + 0x3C);  // dlmalloc mstate (at the arena start)
+        uintptr_t top = *reinterpret_cast<uintptr_t*>(m + 0x18);
+        uintptr_t topsize = *reinterpret_cast<uintptr_t*>(m + 0x0C);
+        unsigned long long used = 0, fr = 0;
+        uintptr_t largest = 0;
+        for (uintptr_t q = m - 8; q < top;) {
+            uint32_t head = *reinterpret_cast<uint32_t*>(q + 4);
+            uint32_t s = head & ~7u;
+            if (s < 16) return false;
+            if (head & 2) used += s;
+            else {
+                fr += s;
+                if (s > largest) largest = s;
+            }
+            q += s;
+        }
+        *usedKb = (unsigned)(used >> 10);
+        *freeKb = (unsigned)(fr >> 10);
+        *topKb = (unsigned)(topsize >> 10);
+        *largestFreeKb = (unsigned)(largest >> 10);
+        *sizeKb = *reinterpret_cast<uint32_t*>(h + 0x38) >> 10;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+void AllocProfHeapReport(const char* when) {
+    for (int id = 0; id < 4; ++id) {
+        if (!g_heapById[id]) continue;
+        unsigned used, fr, top, largest, size;
+        if (!WalkHeap(g_heapById[id], &used, &fr, &top, &largest, &size)) {
+            Log("heap %d (%s) %s: walk failed (heap changing?)", id, kHeapNames[id], when);
+            continue;
+        }
+        Log("heap %d (%s) %s: %u MB in use of %u MB, free %u MB inside (largest %u KB) + %u MB untouched at the top", id,
+            kHeapNames[id], when, used >> 10, size >> 10, fr >> 10, largest, top >> 10);
+    }
+}
+
+// Would dlmalloc satisfy a request of `size` (alignment `align`) right now?
+// Reads the mstate without the heap's lock: a heuristic, erring towards "no".
+// mstate (32-bit dlmalloc): +0x04 treemap, +0x08 dvsize, +0x0C topsize,
+// +0x130 treebins[32]; tree chunk: +0x04 head, +0x10/+0x14 children.
+bool HeapCanFit(void* heap, size_t size, size_t align) {
+    __try {
+        auto m = *reinterpret_cast<BYTE**>(static_cast<BYTE*>(heap) + 0x3C);
+        size_t need = ((size + 8 + 7) & ~size_t(7)) + (align > 8 ? align + 32 : 0);
+        uint32_t treemap = *reinterpret_cast<uint32_t*>(m + 0x04);
+        if (*reinterpret_cast<uint32_t*>(m + 0x0C) > need + 0x100) return true;  // top
+        if (*reinterpret_cast<uint32_t*>(m + 0x08) >= need) return true;          // dv
+        uint32_t x = (uint32_t)(need >> 8);
+        int idx;
+        if (x == 0) idx = 0;
+        else if (x > 0xFFFF) idx = 31;
+        else {
+            unsigned long k;
+            _BitScanReverse(&k, x);
+            idx = (int)((k << 1) + ((need >> (k + 7)) & 1));
+        }
+        if (idx < 31 && (treemap >> (idx + 1)) != 0) return true;  // a larger bin: every chunk there fits
+        if (!(treemap & (1u << idx))) return false;
+        BYTE* stack[64];
+        int sp = 0;
+        stack[sp++] = *reinterpret_cast<BYTE**>(m + 0x130 + 4 * idx);
+        for (int guard = 0; sp && guard < 4096; ++guard) {
+            BYTE* t = stack[--sp];
+            if (!t) continue;
+            if ((*reinterpret_cast<uint32_t*>(t + 4) & ~7u) >= need) return true;
+            for (int c = 0; c < 2 && sp < 64; ++c) stack[sp++] = *reinterpret_cast<BYTE**>(t + 0x10 + 4 * c);
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+// Device Heap out of memory: RFixedSizeHeap::alloc (0x2FF740) does NOT retry
+// a failed allocation - its loop only sleeps (Sleep(100) forever). Textures
+// waiting in the draw's cleanup list (frames re-simulated without a draw
+// don't count them down; 42 x 8 MB waited at the last hang) are therefore
+// released before a big allocation that would not fit.
+unsigned g_preReleases = 0;
+void PreAllocRelease(void* heap, size_t size, size_t align) {
+    if (size < 0x100000 || HeapId(heap) != 1 || HeapCanFit(heap, size, align)) return;
+    ReleaseAllWaitingTexturesFor(size);
+    bool ok = HeapCanFit(heap, size, align);
+    if (g_preReleases++ < 40)
+        Log("heap: Device Heap had no room for %u KB - released waiting textures first: %s", (unsigned)(size >> 10),
+            ok ? "fits now" : "STILL NO ROOM (the game will hang)");
 }
 
 void AllocProfRequest() {

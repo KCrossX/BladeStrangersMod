@@ -15,6 +15,7 @@
 #include "pacing.h"
 #include "rollback.h"
 #include "savestate.h"
+#include "version.h"
 
 namespace mod {
 namespace {
@@ -305,6 +306,7 @@ DWORD g_lingerUntil = 0;  // after a fight: resend our last inputs until then (N
 In g_localState;       // local device state (last event, canonical)
 In g_p2State;          // P2's controller on this machine (simulated opponent, source 1)
 int g_latch = -1;
+int g_lastLatched = -1;  // highest frame latched this fight (g_latch is -1 between latches)
 int g_loggedStates = 0;
 float g_ping = -1;
 
@@ -603,6 +605,311 @@ void LogStats(const char* when) {
     g_sent = g_lost = 0;
 }
 
+// ---- replays ----------------------------------------------------------------------------------
+// Recording ([replay] record=1, modes 1 and 2): every frame that has become
+// final (remote input confirmed, checksum sent - kCkLag frames after it ran)
+// is kept with both players' inputs and its sync checksum; the last few
+// frames are added at the fight's end from what the fight used. The file is
+// written to replays\ when the fight ends.
+// Playback (mode 3, [replay] file=): both players are fed from the file
+// through the same latch as netplay; every frame's checksum is compared with
+// the recording (first mismatch = "diverged").
+// File: ReplayHeader, then per frame a tag byte (bit 0 P1 input follows,
+// bit 1 P2 input follows, bit 2 checksum follows) + those parts; an input not
+// sent is the same as the previous frame's.
+struct ReplayHeader {
+    char magic[4];  // "BSRP"
+    uint32_t version, gameBuild, frames, p1Class, p2Class, delay, sourceMode;
+    uint32_t reserved[8];
+};
+struct RepFrame {
+    In p1, p2;
+    uint32_t ck;
+    bool haveCk;
+};
+bool g_recordReplays = true;     // [replay] record
+wchar_t g_replayFile[MAX_PATH];  // [replay] file (mode 3)
+wchar_t g_gameDir[MAX_PATH];
+RepFrame* g_rep = nullptr;  // the fight being recorded, or the loaded replay (mode 3)
+int g_repN = 0, g_repCap = 0;
+int g_repNext = 0;  // recording: next frame to add
+ReplayHeader g_repHdr = {};
+int g_repDiverged = -1, g_repMatched = 0;
+bool g_repEndLogged = false, g_repClassChecked = false;
+
+// Scripted-rollback test ([replay] rollback_test=1, mode 3): the last
+// rollback_lag frames count as unconfirmed (so they are saved as in netplay),
+// and on average every rollback_every frames a seeded generator picks a
+// rollback of 1..rollback_lag frames - the same file and seed always give
+// the same rollbacks. A frame is compared with the recording once no rollback
+// can reach it any more.
+bool g_rbTest = false;
+int g_rbEvery = 6, g_rbLag = 8;
+uint32_t g_rbSeed = 1, g_rbRng = 1;
+unsigned g_rbForced = 0;
+// Scripted frozen frames (rollback_freeze_every > 0): on average every that
+// many frames, a burst of 1..rollback_freeze_max frozen frames (the game draws
+// without advancing, as in a netplay stall), from their own seeded generator.
+int g_fzEvery = 0, g_fzMax = 4;
+uint32_t g_fzRng = 1;
+int g_fzLeft = 0;
+unsigned g_fzFrames = 0;
+uint32_t FzRand() {
+    g_fzRng ^= g_fzRng << 13;
+    g_fzRng ^= g_fzRng >> 17;
+    g_fzRng ^= g_fzRng << 5;
+    return g_fzRng;
+}
+bool ScriptedFreeze(unsigned frame) {
+    if (g_fzEvery <= 0 || frame < 16) return false;
+    if (g_fzLeft == 0 && FzRand() % (uint32_t)g_fzEvery == 0) g_fzLeft = 1 + (int)(FzRand() % (uint32_t)g_fzMax);
+    if (g_fzLeft == 0) return false;
+    --g_fzLeft;
+    ++g_fzFrames;
+    return true;
+}
+
+uint32_t RbRand() {
+    g_rbRng ^= g_rbRng << 13;
+    g_rbRng ^= g_rbRng >> 17;
+    g_rbRng ^= g_rbRng << 5;
+    return g_rbRng;
+}
+
+// Netplay poll in playback: the frame a scripted rollback goes back to, or -1.
+int ScriptedRollback(unsigned nextFrame) {
+    if (!g_rbTest || nextFrame < 16u + (unsigned)g_rbLag) return -1;
+    if (RbRand() % (uint32_t)g_rbEvery != 0) return -1;
+    int depth = 1 + (int)(RbRand() % (uint32_t)g_rbLag);
+    ++g_rbForced;
+    return (int)nextFrame - depth;
+}
+
+bool RepPush(const RepFrame& f) {
+    if (g_repN == g_repCap) {
+        int cap = g_repCap ? g_repCap * 2 : 8192;
+        auto grown = static_cast<RepFrame*>(realloc(g_rep, cap * sizeof(RepFrame)));
+        if (!grown) return false;
+        g_rep = grown;
+        g_repCap = cap;
+    }
+    g_rep[g_repN++] = f;
+    return true;
+}
+
+// Adds frames up to f (inclusive): our input from the local ring, the other
+// player's confirmed input (or, beyond the confirmed frames at the fight's
+// end, the input the fight last used).
+uint32_t g_recClasses[2] = {};  // the fighters' classes, taken while the fight runs
+
+void RecordUpTo(int f) {
+    if (!g_recClasses[0] && f >= 40) RollbackCharClasses(g_recClasses);
+    if (!g_recordReplays || g_mode == 3) return;
+    for (; g_repNext <= f; ++g_repNext) {
+        int k = g_repNext;
+        if (k < 0) continue;
+        In mine = g_local[k % kRingIn];
+        In theirs = k <= g_remoteTop ? g_remote[k % kRingIn] : g_used[k % kRingIn];
+        const Ck& c = g_ck[k % kCk];
+        RepFrame r;
+        r.p1 = g_side == 1 ? mine : theirs;
+        r.p2 = g_side == 1 ? theirs : mine;
+        r.haveCk = c.frame == k && c.haveMine;
+        r.ck = r.haveCk ? c.mine : 0;
+        if (!RepPush(r)) return;
+    }
+}
+
+void WriteReplayFile() {
+    if (!g_recordReplays || g_mode == 3 || g_repN <= 0) return;
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    wsprintfW(dir, L"%sreplays", g_gameDir);
+    CreateDirectoryW(dir, nullptr);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wsprintfW(path, L"%s\\replay-%04d%02d%02d-%02d%02d%02d.bsr", dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+              t.wSecond);
+    ReplayHeader h = {};
+    memcpy(h.magic, "BSRP", 4);
+    h.version = 1;
+    h.gameBuild = (uint32_t)kSupportedPeTimestamp;
+    h.frames = (uint32_t)g_repN;
+    h.p1Class = g_recClasses[0];  // taken during the fight (at its end the objects are being torn down)
+    h.p2Class = g_recClasses[1];
+    h.delay = (uint32_t)g_delay;
+    h.sourceMode = (uint32_t)g_mode;
+    size_t cap = sizeof(h) + (size_t)g_repN * (1 + 2 * kStateBytes + 4);
+    auto buf = static_cast<uint8_t*>(malloc(cap));
+    if (!buf) return;
+    memcpy(buf, &h, sizeof(h));
+    size_t len = sizeof(h);
+    In p1 = {}, p2 = {};
+    for (int i = 0; i < g_repN; ++i) {
+        const RepFrame& r = g_rep[i];
+        uint8_t tag = 0;
+        if (i == 0 || !Same(r.p1, p1)) tag |= 1;
+        if (i == 0 || !Same(r.p2, p2)) tag |= 2;
+        if (r.haveCk) tag |= 4;
+        buf[len++] = tag;
+        if (tag & 1) {
+            memcpy(buf + len, r.p1.s, kStateBytes);
+            len += kStateBytes;
+        }
+        if (tag & 2) {
+            memcpy(buf + len, r.p2.s, kStateBytes);
+            len += kStateBytes;
+        }
+        if (tag & 4) {
+            memcpy(buf + len, &r.ck, 4);
+            len += 4;
+        }
+        p1 = r.p1;
+        p2 = r.p2;
+    }
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD w = 0;
+    bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, buf, (DWORD)len, &w, nullptr) && w == len;
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    free(buf);
+    Log("replay: %s %ls - %d frames, %u KB, characters %06X vs %06X", ok ? "saved" : "COULD NOT SAVE", path, g_repN,
+        (unsigned)(len / 1024), h.p1Class, h.p2Class);
+}
+
+bool LoadReplayFile() {
+    wchar_t path[MAX_PATH];
+    if (g_replayFile[0] && g_replayFile[1] == L':')
+        lstrcpynW(path, g_replayFile, MAX_PATH);
+    else
+        wsprintfW(path, L"%s%s", g_gameDir, g_replayFile);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        Log("replay: cannot open %ls (set [replay] file=)", path);
+        return false;
+    }
+    DWORD size = GetFileSize(f, nullptr), got = 0;
+    auto buf = static_cast<uint8_t*>(malloc(size ? size : 1));
+    bool read = buf && ReadFile(f, buf, size, &got, nullptr) && got == size;
+    CloseHandle(f);
+    if (!read || size < sizeof(ReplayHeader) || memcmp(buf, "BSRP", 4) != 0) {
+        Log("replay: %ls is not a replay file", path);
+        free(buf);
+        return false;
+    }
+    memcpy(&g_repHdr, buf, sizeof(g_repHdr));
+    if (g_repHdr.version != 1) Log("replay: %ls has version %u (expected 1) - trying anyway", path, g_repHdr.version);
+    if (g_repHdr.gameBuild != (uint32_t)kSupportedPeTimestamp)
+        Log("replay: WARNING - recorded with another game build (%u)", g_repHdr.gameBuild);
+    g_repN = 0;
+    size_t pos = sizeof(ReplayHeader);
+    In p1 = {}, p2 = {};
+    for (uint32_t i = 0; i < g_repHdr.frames && pos < size; ++i) {
+        uint8_t tag = buf[pos++];
+        RepFrame r = {};
+        if (tag & 1) {
+            if (pos + kStateBytes > size) break;
+            memcpy(p1.s, buf + pos, kStateBytes);
+            pos += kStateBytes;
+        }
+        if (tag & 2) {
+            if (pos + kStateBytes > size) break;
+            memcpy(p2.s, buf + pos, kStateBytes);
+            pos += kStateBytes;
+        }
+        if (tag & 4) {
+            if (pos + 4 > size) break;
+            memcpy(&r.ck, buf + pos, 4);
+            pos += 4;
+            r.haveCk = true;
+        }
+        r.p1 = p1;
+        r.p2 = p2;
+        if (!RepPush(r)) break;
+    }
+    free(buf);
+    Log("replay: loaded %ls - %d of %u frames, characters %06X vs %06X, recorded in mode %u with delay %u", path, g_repN,
+        g_repHdr.frames, g_repHdr.p1Class, g_repHdr.p2Class, g_repHdr.sourceMode, g_repHdr.delay);
+    return g_repN > 0;
+}
+
+// Playback, once per live frame: the previous frame has run - compare its
+// checksum with the recording; check the characters once they are known.
+void ReplayCheck(unsigned frame) {
+    int f = (int)frame - 1 - (g_rbTest ? g_rbLag : 0);  // rollback test: only frames no rollback can reach
+    if (f >= 0 && f < g_repN && g_rep[f].haveCk) {
+        const Ck& c = g_ck[f % kCk];
+        if (c.frame == f && c.haveMine) {
+            if (c.mine == g_rep[f].ck) {
+                ++g_repMatched;
+            } else if (g_repDiverged < 0) {
+                g_repDiverged = f;
+                Log("replay: DIVERGED at frame %d - checksum %08X, the recording has %08X (%d frames matched before)", f,
+                    c.mine, g_rep[f].ck, g_repMatched);
+            }
+        }
+    }
+    if (f > 0 && f % 600 == 0 && g_repDiverged < 0)
+        Log("replay: frame %d of %d - all %d checked frames match the recording", f, g_repN, g_repMatched);
+    if (!g_repClassChecked && frame >= 40) {
+        uint32_t cls[2];
+        if (RollbackCharClasses(cls)) {
+            g_repClassChecked = true;
+            if (g_repHdr.p1Class && (cls[0] != g_repHdr.p1Class || cls[1] != g_repHdr.p2Class))
+                Log("replay: WARNING - this fight is %06X vs %06X, the recording is %06X vs %06X: pick the same "
+                    "characters (and sides)",
+                    cls[0], cls[1], g_repHdr.p1Class, g_repHdr.p2Class);
+            else
+                Log("replay: characters match the recording");
+        }
+    }
+}
+
+// ---- scripted local input (two-copy test without controllers) ---------------------------------
+// [netplay] local_input=2: this copy's player replays its side's inputs from
+// [replay] file, frame by frame (looping at the end). local_input=3: random
+// mashing - each input is a state picked at random from the file (either
+// player), held for 1..input_hold_max frames; [netplay] input_seed picks the
+// sequence. The file's characters don't have to match the fight.
+RepFrame* g_srcRep = nullptr;
+int g_srcN = 0;
+uint32_t g_inRng = 1;
+int g_holdMax = 12;
+In g_held = {};
+int g_heldLeft = 0;
+
+uint32_t InRand() {
+    uint32_t x = g_inRng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return g_inRng = x;
+}
+
+bool LoadInputSource(uint32_t seed) {
+    if (!LoadReplayFile()) return false;
+    g_srcRep = g_rep;  // the recorder starts its own buffer
+    g_srcN = g_repN;
+    g_rep = nullptr;
+    g_repN = g_repCap = 0;
+    g_repHdr = {};
+    g_inRng = (seed * 2654435761u) ^ (uint32_t)g_side * 0x9E3779B9u;
+    if (!g_inRng) g_inRng = 1;
+    return true;
+}
+
+In ScriptedLocalInput(int f) {
+    if (g_localSource == 2) {
+        const RepFrame& r = g_srcRep[f % g_srcN];
+        return g_side == 1 ? r.p1 : r.p2;
+    }
+    if (g_heldLeft-- <= 0) {
+        uint32_t x = InRand();
+        const RepFrame& r = g_srcRep[x % (uint32_t)g_srcN];
+        g_held = (InRand() & 1) ? r.p1 : r.p2;
+        g_heldLeft = (int)(InRand() % (uint32_t)g_holdMax);
+    }
+    return g_held;
+}
+
 }  // namespace
 
 void NetplayInstall(const wchar_t* ini) {
@@ -625,6 +932,46 @@ void NetplayInstall(const wchar_t* ini) {
     g_localSource = GetPrivateProfileIntW(L"netplay", L"local_input", 0, ini);
     g_localPort = GetPrivateProfileIntW(L"netplay", L"port", 7000, ini);
     {
+        GetModuleFileNameW(nullptr, g_gameDir, MAX_PATH);
+        wchar_t* slash = wcsrchr(g_gameDir, L'\\');
+        if (slash) slash[1] = 0;
+        g_recordReplays = GetPrivateProfileIntW(L"replay", L"record", 1, ini) != 0;
+        GetPrivateProfileStringW(L"replay", L"file", L"", g_replayFile, MAX_PATH, ini);
+        g_rbTest = GetPrivateProfileIntW(L"replay", L"rollback_test", 0, ini) != 0;
+        g_rbEvery = GetPrivateProfileIntW(L"replay", L"rollback_every", 6, ini);
+        g_rbLag = GetPrivateProfileIntW(L"replay", L"rollback_lag", 8, ini);
+        g_rbSeed = (uint32_t)GetPrivateProfileIntW(L"replay", L"rollback_seed", 1, ini);
+        g_fzEvery = GetPrivateProfileIntW(L"replay", L"rollback_freeze_every", 0, ini);
+        g_fzMax = GetPrivateProfileIntW(L"replay", L"rollback_freeze_max", 4, ini);
+        if (g_fzMax < 1) g_fzMax = 1;
+        if (g_mode == 3 && g_fzEvery > 0) Log("replay: frozen frames - a burst of 1..%d every ~%d frames", g_fzMax, g_fzEvery);
+        if (g_rbEvery < 1) g_rbEvery = 1;
+        if (g_rbLag < 1) g_rbLag = 1;
+        if (g_rbLag > 12) g_rbLag = 12;  // 8 saves every 2nd frame reach 16 frames back
+        if (g_mode == 3 && g_rbTest)
+            Log("replay: rollback test - a rollback of 1..%d frames every ~%d frames (seed %u); frames are checked once out of reach", g_rbLag, g_rbEvery, g_rbSeed);
+        if (g_mode == 3) {
+            g_side = 1;  // playback: "local" = P1, "remote" = P2, both from the file
+            if (!LoadReplayFile()) Log("replay: nothing to play - fights run with no input");
+            Log("netplay: mode 3 - replay playback (both players from the file, no network)");
+        } else if (g_mode == 1 || g_mode == 2) {
+            Log("replay: netplay fights are %s", g_recordReplays ? "recorded to replays\\" : "not recorded ([replay] record=0)");
+        }
+        if (g_mode == 2 && (g_localSource == 2 || g_localSource == 3)) {
+            uint32_t seed = (uint32_t)GetPrivateProfileIntW(L"netplay", L"input_seed", 1, ini);
+            g_holdMax = GetPrivateProfileIntW(L"netplay", L"input_hold_max", 12, ini);
+            if (g_holdMax < 1) g_holdMax = 1;
+            if (LoadInputSource(seed))
+                Log("netplay: P%d's input is %s", g_side,
+                    g_localSource == 2 ? "played from the replay file (its own side, looping)"
+                                       : "random mashing (states from the replay file)");
+            else {
+                Log("netplay: local_input=%d needs [replay] file= - using this PC's controller", g_localSource);
+                g_localSource = 0;
+            }
+        }
+    }
+    {
         wchar_t w[96];
         GetPrivateProfileStringW(L"netplay", L"remote", L"127.0.0.1:7001", w, 96, ini);
         char a[96];
@@ -646,7 +993,12 @@ void NetplayInstall(const wchar_t* ini) {
     if (g_mode == 2) {
         bool ok = UdpOpen();
         Log("netplay: UDP %s - this copy plays P%d (%s), port %d, other side %s:%d, delay %d f", ok ? "ready" : "FAILED",
-            g_side, g_localSource == 1 ? "echoing the other player's input" : "from this PC's controller", g_localPort,
+            g_side,
+            g_localSource == 1   ? "echoing the other player's input"
+            : g_localSource == 2 ? "inputs from the replay file"
+            : g_localSource == 3 ? "random mashing"
+                                 : "from this PC's controller",
+            g_localPort,
             g_remoteHost, g_remotePort, g_delay);
         if (g_udpSim)
             Log("netplay: udp_sim on - arriving packets wait %d ms + jitter up to %d ms (round trip ~%d ms with the "
@@ -685,8 +1037,9 @@ void NetplayOnNewBattle() {
 // battle's first update left everything randomized while it was being
 // created different between the two games: desync from frame 15.)
 void NetplayOnFrame() {
-    if (g_mode != 2 || g_session) return;
-    Seed();
+    if (g_mode == 0 || g_session) return;
+    Seed();  // also modes 1 and 3: a recording and its playback must build the battle from the same state
+    if (g_mode != 2) return;
     // After a fight: resend our last inputs until the other side has them all.
     if (g_lingerUntil && (int)(GetTickCount() - g_lingerUntil) < 0) {
         uint8_t pkt[kMaxPacket];
@@ -755,6 +1108,18 @@ bool NetplayBeginFight() {
     memset(g_ck, 0, sizeof(g_ck));
     for (Ck& c : g_ck) c.frame = -1;
     g_ckMatched = g_ckDesyncs = 0;
+    g_repNext = 0;  // replay: a fresh recording (modes 1, 2) / playback from frame 0 (mode 3)
+    if (g_mode != 3) g_repN = 0;
+    g_repDiverged = -1;
+    g_repMatched = 0;
+    g_repEndLogged = g_repClassChecked = false;
+    g_lastLatched = -1;
+    g_recClasses[0] = g_recClasses[1] = 0;
+    g_rbRng = g_rbSeed ? g_rbSeed : 1;  // rollback test: the same schedule every playback
+    g_rbForced = 0;
+    g_fzRng = (g_rbSeed ? g_rbSeed : 1) * 2654435761u | 1;
+    g_fzLeft = 0;
+    g_fzFrames = 0;
     g_firstDesync = -1;
     g_haveRemoteAdv = false;
     g_remoteAdv = g_lastLocalAdv = 0;
@@ -801,6 +1166,16 @@ void NetplayEndFight(const char* why) {
     if (g_mode == 2)
         Log("netplay: sync check - %u checksums matched, %u DESYNCS%s", g_ckMatched, g_ckDesyncs,
             g_ckDesyncs ? " (see the first DESYNC line above)" : "");
+    if (g_mode == 3) {
+        if (g_repDiverged >= 0)
+            Log("replay: playback ended at frame %d - DIVERGED from the recording at frame %d", g_lastLatched, g_repDiverged);
+        else
+            Log("replay: playback ended at frame %d - all %d checked frames matched the recording", g_lastLatched, g_repMatched);
+        if (g_rbTest || g_fzEvery > 0) Log("replay: test - %u scripted rollbacks, %u scripted frozen frames", g_rbForced, g_fzFrames);
+    } else {
+        RecordUpTo(g_lastLatched);  // the frames not final yet: as the fight last ran them
+        WriteReplayFile();
+    }
     g_session = false;
     g_localIn = g_remoteIn = g_localQ = g_remoteQ = nullptr;
     // The other game may still be a few frames short of the end and need our
@@ -811,6 +1186,7 @@ void NetplayEndFight(const char* why) {
 
 int NetplayPoll(unsigned nextFrame) {
     if (!g_session) return -1;
+    if (g_mode == 3) return ScriptedRollback(nextFrame);  // playback: none, or a scripted one (rollback test)
     if (g_mode == 1) PeerStep();
     int mismatch = -1;
     uint8_t pkt[kMaxPacket];
@@ -856,6 +1232,7 @@ int NetplayPoll(unsigned nextFrame) {
 }
 
 bool NetplayShouldWait(unsigned frame) {
+    if (g_session && g_mode == 3) return ScriptedFreeze(frame);  // playback: scripted frozen frames (test)
     if (!g_session || g_mode != 2 || !g_haveRemoteAdv) return false;
     float diff = (LocalAdvantage(frame) - g_remoteAdv) / 2.f;
     // Ahead of the other side: stretch this frame by 2 ms instead of freezing
@@ -882,7 +1259,7 @@ bool NetplayTimeSyncSlowing() { return g_session && g_stretching; }
 // them (two-game test). Nothing the players do matters this early.
 constexpr int kConfirmedOnlyFrames = 16;
 bool NetplayCanAdvance(unsigned frame) {
-    if (!g_session) return true;
+    if (!g_session || g_mode == 3) return true;
     if ((int)frame < kConfirmedOnlyFrames) return (int)frame <= g_remoteTop;
     return (int)frame <= g_remoteTop + kMaxAhead;
 }
@@ -1037,6 +1414,14 @@ void PadCheck(unsigned frame) {
 
 void NetplayAdvanceLocal(unsigned frame, void* const* inputs, int numInputs) {
     if (!g_session) return;
+    if (g_mode == 3) {  // replay playback: nothing to send, check the previous frame against the recording
+        NetplayPumpInputs(inputs, numInputs);
+        ReplayCheck(frame);
+        ++g_liveFrames;
+        ++g_totalFrames;
+        if (g_liveFrames >= 600) LogStats("last 10 s");
+        return;
+    }
     NetplayPumpInputs(inputs, numInputs);
     PadCheck(frame);
     int f = (int)frame + g_delay;
@@ -1044,6 +1429,8 @@ void NetplayAdvanceLocal(unsigned frame, void* const* inputs, int numInputs) {
     if (g_mode == 2 && g_localSource == 1) {  // no second controller needed: repeat the other player
         int src = f - g_echoFrames;
         mine = (src >= 0 && src <= g_remoteTop) ? g_remote[src % kRingIn] : In{};
+    } else if (g_mode == 2 && (g_localSource == 2 || g_localSource == 3)) {
+        mine = ScriptedLocalInput(f);
     }
     g_local[f % kRingIn] = mine;
     if (f > g_localTop) g_localTop = f;
@@ -1079,13 +1466,18 @@ void NetplayAdvanceLocal(unsigned frame, void* const* inputs, int numInputs) {
             Send(pkt, 17);
             CkCompare(c);
         }
+        RecordUpTo(ckf);  // the frame is final: into the replay
     }
     ++g_liveFrames;
     ++g_totalFrames;
     if (g_liveFrames >= 600) LogStats("last 10 s");
 }
 
-void NetplaySetLatchFrame(int frame) { g_latch = frame; }
+
+void NetplaySetLatchFrame(int frame) {
+    g_latch = frame;
+    if (frame > g_lastLatched) g_lastLatched = frame;
+}
 
 bool NetplayPop(void* queue, void* out, bool* ret) {
     if (!g_session) return false;
@@ -1101,7 +1493,21 @@ bool NetplayPop(void* queue, void* out, bool* ret) {
         return false;
     }
     In in;
-    if (queue == g_localQ) {
+    if (g_mode == 3) {  // replay playback: both players from the file
+        if (queue != g_localQ && queue != g_remoteQ) {
+            *ret = false;
+            return true;
+        }
+        if (g_latch < g_repN) {
+            in = queue == g_localQ ? g_rep[g_latch].p1 : g_rep[g_latch].p2;
+        } else {
+            in = In{};
+            if (!g_repEndLogged) {
+                g_repEndLogged = true;
+                Log("replay: end of the recording at frame %d - both players get no input from here", g_latch);
+            }
+        }
+    } else if (queue == g_localQ) {
         in = g_latch <= g_localTop ? g_local[g_latch % kRingIn] : g_localState;
     } else if (queue == g_remoteQ) {
         in = Predict(g_latch);
@@ -1144,7 +1550,12 @@ void NetplayNoteFrameWork(double ms) {
     if (ms > 16.7) ++g_workOverBudget;
 }
 
-int NetplayConfirmedFrame() { return g_remoteTop; }
+// Playback: every frame is final (no saves) - except in the rollback test,
+// where the last rollback_lag frames count as unconfirmed.
+int NetplayConfirmedFrame() {
+    if (g_mode != 3) return g_remoteTop;
+    return g_rbTest ? g_lastLatched - g_rbLag : 0x3FFFFFFF;
+}
 
 void NetplayNoteCatchUp() { ++g_catchUps; }
 

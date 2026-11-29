@@ -113,6 +113,7 @@ extern int g_epoch;
 extern int g_chanStamp[32];
 bool AudioResimSkip(int idx, uintptr_t data);  // below
 void AudioRecordLivePlay(int idx, uintptr_t data);
+void AudioClearChannelForResim(int idx);
 extern uintptr_t g_chanData[32];
 }  // namespace mod
 
@@ -125,6 +126,7 @@ extern "C" int __cdecl AudioNotePlay(uintptr_t mgr, int idx, uintptr_t data, uin
         mod::Note(2, idx, ret);
         return 1;
     }
+    mod::AudioClearChannelForResim(idx);
     mod::g_chanStamp[idx] = mod::g_epoch;  // started after the latest save
     mod::g_chanData[idx] = data;
     mod::AudioRecordLivePlay(idx, data);
@@ -257,7 +259,7 @@ struct SaveSet {
 SaveSet g_saveSets[16];  // by epoch % 16
 uintptr_t g_toRelease[32];
 int g_numToRelease = 0;
-unsigned g_statReleased = 0, g_statReleaseBad = 0;
+unsigned g_statReleased = 0, g_statReleaseBad = 0, g_statRestartedAtSave = 0;
 
 // Sound data a channel is playing ([ch+4]), or 0.
 uintptr_t ChannelData(int idx) {
@@ -288,7 +290,15 @@ void CollectReleases(int target) {
     const SaveSet& s = g_saveSets[target % 16];
     if (s.epoch != target) return;
     for (int k = 0; k < s.n; ++k) {
-        if (ChannelData(s.ch[k]) == s.data[k]) continue;  // still the same sound
+        // Still the same play: same data, started before the save. The same
+        // data started again since (the stage music: one sound data, stopped
+        // and played again each round) is a newer play that AudioStopNewerThan
+        // stops; the play that was running at the save has ended all the same,
+        // and the restored count still holds its reference. Skipping it leaked
+        // one reference per such rollback: the track (up to 40 MB of the 64 MB
+        // music heap) was never freed and the next screen's music didn't fit.
+        if (ChannelData(s.ch[k]) == s.data[k] && g_chanStamp[s.ch[k]] < target) continue;
+        if (ChannelData(s.ch[k]) == s.data[k]) ++g_statRestartedAtSave;
         if (g_numToRelease < 32) g_toRelease[g_numToRelease++] = s.data[k];
     }
 }
@@ -378,9 +388,13 @@ bool ChannelPlaying(int idx) {
     return ch && *reinterpret_cast<void**>(ch + 0x28);
 }
 
+// Re-simulated plays are recorded too: they are what the corrected timeline
+// started, so a later rollback over the same frame finds them and skips the
+// play instead of starting it again (music started first in a re-simulation
+// was replayed on every following rollback).
 void AudioRecordLivePlay(int idx, uintptr_t data) {
     g_pending[idx] = false;  // a new start replaces whatever was pending on the channel
-    if (!RollbackActive() || RollbackInResim() || RollbackFramePhase() != 1) return;
+    if (!RollbackActive() || RollbackFramePhase() != 1) return;
     unsigned f = RollbackCurrentFrame();
     LivePlays& lp = g_live[f % 32];
     if (lp.frame != f) {
@@ -410,17 +424,46 @@ bool AudioResimSkip(int idx, uintptr_t data) {
     return false;
 }
 
+// A pending sound whose sound data was already playing on that channel at
+// the target save (the stage music: one sound data, stopped and started
+// again each round) kept its reference through the restore - the count at the
+// save includes that play. Giving it one more leaked a reference: the
+// track (up to 40 MB) was never freed and the next fight's music didn't fit.
+bool g_pendHadRef[32];
+unsigned g_statSameAtSave = 0;
+
 int AudioRollbackLoad(int back) {
     int target = g_epoch - back, kept = 0;
+    const SaveSet& s = g_saveSets[target % 16];
     for (int i = 0; i < 32; ++i) {
         g_pending[i] = false;
+        g_pendHadRef[i] = false;
         if (!ChannelPlaying(i) || g_chanStamp[i] < target) continue;
         g_pending[i] = true;
         g_pendData[i] = g_chanData[i];
+        if (s.epoch == target)
+            for (int k = 0; k < s.n; ++k)
+                if (s.ch[k] == i && s.data[k] == g_pendData[i]) g_pendHadRef[i] = true;
         ++kept;
     }
     g_epoch = target;
     return kept;
+}
+
+// A re-simulated play that is not skipped, on a channel that is still
+// playing: stop that sound first. Played over, its voice kept running with
+// no channel pointing at it and kept its sound data (fight music, up to 40 MB
+// of the 64 MB music heap) - the next fight's music no longer fit.
+unsigned g_statResimReplaced = 0;
+void AudioClearChannelForResim(int idx) {
+    if (!RollbackInResim() || !ChannelPlaying(idx)) return;
+    BYTE* mgr = Manager();
+    auto stop = reinterpret_cast<ChannelStopFn>(GameRva(rva::kAudioChannelStop));
+    g_modStop = true;
+    stop(*reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * idx), 0, 0);
+    g_modStop = false;
+    g_pending[idx] = false;
+    ++g_statResimReplaced;
 }
 
 int AudioRollbackDone() {
@@ -448,6 +491,10 @@ int AudioKeepRestore() {
     static uintptr_t vt = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kSoundDataVt;
     for (int i = 0; i < 32; ++i) {
         if (!g_pending[i] || !g_pendData[i]) continue;
+        if (g_pendHadRef[i]) {
+            ++g_statSameAtSave;
+            continue;
+        }
         if (*reinterpret_cast<uintptr_t*>(g_pendData[i]) == vt) {
             ++*reinterpret_cast<LONG*>(g_pendData[i] + 4);
             ++g_statComp;
@@ -502,11 +549,27 @@ void AudioProbeReport(const char* what) {
             g_statReleased, g_statReleaseBad);
         g_statReleased = g_statReleaseBad = 0;
     }
+    if (g_statRestartedAtSave) {
+        Log("audio through loads: %u of those were sounds playing at the save and started again since "
+            "(stage music restarted)",
+            g_statRestartedAtSave);
+        g_statRestartedAtSave = 0;
+    }
     if (g_statSkipped || g_statStopped || g_statComp || g_statBad) {
         Log("audio through rollbacks: %u re-simulated plays skipped (already playing), %u mispredicted sounds stopped, "
             "%u references given back after a restore, %u kept sounds whose data was gone",
             g_statSkipped, g_statStopped, g_statComp, g_statBad);
         g_statSkipped = g_statStopped = g_statComp = g_statBad = 0;
+    }
+    if (g_statSameAtSave) {
+        Log("audio through rollbacks: %u restarted sounds already playing at the target save (no reference given back)",
+            g_statSameAtSave);
+        g_statSameAtSave = 0;
+    }
+    if (g_statResimReplaced) {
+        Log("audio through rollbacks: %u re-simulated plays on a channel still playing (old sound stopped first)",
+            g_statResimReplaced);
+        g_statResimReplaced = 0;
     }
     static bool dumped = false;
     if (!dumped) {

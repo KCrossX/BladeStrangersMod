@@ -929,20 +929,91 @@ state that follows drawing or real time, and go to a private copy in netplay:
 - **Locks:** locktrack now records a lock before Enter and drops it after
   Leave; the old order let a load overwrite a lock a job-system worker
   (`0x1A5D80`) held (C0000264).
-- **HUD flicker on rollbacks (open):** battle HUD update is `0x0E7570`
-  (thiscall, once per frame from `0x0E1C67`; `BattleHud_GaugeUpper` slot 4,
-  HpGauge slot 4). Ruled out: draw-cleanup catch-up, sprite skip, frozen
-  frames (HUD update on frozen frames, `frozen_hud`), resim render update;
-  save_every=2 makes it worse. Next suspect: GL contents not restored on
-  loads in netplay (TexBackup/BufBackup off).
+- **HUD flicker (fixed 2026-11-28):** caused by frozen frames (netplay
+  stalls / time-sync waits), reproduced with the replay test's scripted
+  frozen frames. The mod's frozen frame skipped GameApp::v7 and ran only the
+  render managers of v8; something in v8 keeps the win count / health bar
+  drawn. Now frozen frames run the game's own stall: v7 and v8 under the
+  update mask `0x61F78C = 0xFF000002` (`frozen_update=2`). v8 also resets the
+  characters' afterimage jitter (`0x22C240`), which the next battle step
+  reads before drawing a fight random number - one extra reset made the
+  replay diverge (frame 3924), so afterimage on/reset calls are skipped in
+  that masked v8. Result: no flicker, 4634/4634 frames matched with 815
+  rollbacks and 412 frozen frames. (The battle HUD manager `0x0E7570` is
+  called from inside the battle step, `LGameMode_battle` slot 4.)
+  In two-copy netplay that version (`frozen_update=2`) still desynced at
+  frame 4209: `LDisplayAfterImage`'s per-frame step `0x22CAE0` (thiscall,
+  dt in xmm1; called from `0x22F216` / `0x22F324`) also ran in the masked
+  v8 and changed whether the next step draws (fight RNG draw at
+  `0x22CCDF`). It is now skipped in frozen frames too. And game 1 could not
+  load the next fight: its BGM heap still held the previous fight's music
+  (27 MB) - possibly from the masked v7. `frozen_update=3` (masked v8 only)
+  still desynced (frame 4058) and still left the music allocated, so the
+  whole of v8 is out. v8's tail: updater list `[0x5C5074]` (next `+0x0C`,
+  flags `+0x70`, update vfunc `+0x0C(dt)`; runs only entries whose flags
+  match the update mask `0x61F78C`, else `[0x5F369C]`, else `[0x5E234C]`),
+  `0x293DE0`, second manager set `0x2CFA50` on `[0x5F8178]` (if its `+0xA8`
+  object allows) / `[0x5F8174]` / `[0x5F8170]`, `0x297870`. Before it:
+  dirty lists at `app+0x7EC` (40) / `+0x930` (20) (flag byte `+0x18`, vfunc
+  `+0x14(0)`), node lists `[0x5E1940]` / `[0x5E06DC]`, the render managers.
+  `frozen_update=4` (default now): render managers + the stall-mask updaters
+  + the second manager set only.
+- **Recorded input streams ("replays", 2026-11-28):** there is no replay file
+  or replay menu. The game keeps an in-memory record/replay of per-player
+  input on the app object, used by its own online play (`SessionWorkerThread`,
+  `0x5A7880..`) and by a developer test mode, `LGameMode_test_006`
+  (`0x54E570` / `0x54EE00`; debug strings "Record Battle", "Replay Round %d",
+  Stage / Chara1-2 / Color1-2 / Input1-2 (pad or CPU), "ExePlayerIdx"). No
+  file I/O anywhere in it (only Enter/LeaveCriticalSection).
+  - App fields: `+0xC14` mode (`0x098B00`; 2 = characters read from the
+    stream, 1 = recording), `+0xC1C..0xC20` list of finished rounds,
+    `+0xC28` round being recorded, `+0xC2C` round being played,
+    `+0xC80` 8 bytes, `+0xC88` 0x58-byte header of the played round
+    (battle settings), `+0xCE0` / `+0xCE4` / `+0xCE8` current / last /
+    selected index, lock `+0xBFC`.
+  - API (all on `[0x9F0860]`): `0x0980E0` start recording a round (reads
+    the battle settings through `0x08D630`; ret 4), `0x097E80` append an
+    entry for a player (ret 0xC), `0x097D80..` finish the round (push to the
+    list), `0x098020` discard it, `0x0984F0` recording?, `0x098530`
+    playing?, `0x098570` / `0x0985B0` round count, `0x0985F0` select round
+    (index, out header; ret 8), `0x098810` read / `0x0988A0` advance a
+    player's next entry, `0x0986C0` playback state check.
+  - Round object: per-player queue `[round+0x20+p*4]`; queue ring data
+    `+0x10`, write index `+0x14`, read index `+0x18`; flag `[round+0x50]`
+    bit 1. Entry 0x14 bytes: held, pressed, released, repeat (the RInput
+    fields `+0x1B4/+0x14/+0x18/+0x1C`), then a byte whose bit 0 means
+    "another entry follows for this frame".
+  - Recording happens in the character input (`0x1AD136..0x1AD16A`): mode 1
+    and `0x0984F0` -> `0x097E80(player, entry, 0)`. Playback: `0x1ACDB3..`
+    mode 2 -> pop entries via `0x098810` / `0x0988A0` instead of reading the
+    RInput. Battle mode slot 4 selects the round (`0x0DCC69` ->
+    `0x0985F0`) and discards (`0x0DF7BD`).
+  - Playback bypasses the RInput objects (and so the mod's input latch).
+- **Mod replays (2026-11-28):** netplay fights are recorded to
+  `replays\replay-<date>-<time>.bsr` (header `BSRP` v1: game build, frames,
+  fighter classes, delay, source mode; per frame a tag byte + changed P1 /
+  P2 0x34-byte states + the frame's sync checksum). Frames are taken when
+  final (remote input confirmed, checksum sent). `[netplay] mode=3` plays a
+  file back through the netplay latch and compares every frame's checksum.
+  First test: both copies wrote byte-identical files; playback matched all
+  4634 frames and ended on the same frame as the recorded fight.
 - **Allocator:** `RFixedSizeHeap` wraps dlmalloc (mspace at `[heap+0x3C]`).
-  Out of memory = endless `Sleep(100)` retry, not a crash.
+  Out of memory = endless `Sleep(100)` loop, not a crash, and NOT a retry
+  (2026-11-29, read from memory): `0x2FF740` holds the heap lock (`[heap+8]`),
+  calls dlmalloc once and on null loops `call [0x76E168]` -> `0x340440` ->
+  `0x3407C0` -> `Sleep(100)` -> back, never calling malloc again. Freeing
+  memory from the Sleep (the old texture release) cannot help; the mod now
+  frees waiting textures before a Device Heap request that would not fit.
 - **Per-player stage and colour (2026-11-28):** a fight with a different
   stage in each game (UFO stage in one, a prop-less stage in the other),
   with a different colour picked in each window, ran 5,857 frames with 0
   desyncs. Only the start differed: the game with the lighter stage waited
   ~800 stall frames while the other finished loading. So each player can keep
   their own stage and colour; characters, sides and inputs must still match.
+  **Overturned 2026-11-29:** three desyncs (4094, 4470, 8842) all had a
+  different stage per copy (two were a round-start voice roll at `0x1B24EF`
+  made a frame earlier on one side); the same seeded fights on one stage ran
+  4 in a row with 0 desyncs. The stage must match (colour still untested).
 - **Comparing memory across processes:** heap arenas and game.exe load at
   different addresses, and objects sit at different offsets inside the
   heaps (different allocation history), so raw memory can't be compared.

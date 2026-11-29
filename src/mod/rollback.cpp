@@ -1,10 +1,11 @@
-#include "rollback.h"
+﻿#include "rollback.h"
 
 #include <windows.h>
 #include <intrin.h>
 #include <stdint.h>
 #include <string.h>
 
+#include "allocprof.h"
 #include "arena.h"
 #include "audio.h"
 #include "battle.h"
@@ -88,6 +89,14 @@ bool g_netActive = false;       // netplay session drives this fight (rollback.c
 void* g_netBattle = nullptr;    // fight the netplay session was started for (or refused)
 bool g_netStalled = false;      // this presented frame was a stall (no game frame ran)
 bool g_netStallThisFrame = false;  // inside the frozen mode update of a stall
+int g_frozenUpdate = 4;  // [rollback] frozen_update: 0 render managers only, 1 + masked mode update, 2 + masked object update
+// Inside the masked object update of a frozen frame (frozen_update=2). It
+// would also reset the characters' afterimage jitter (0x22C240), which the
+// next battle step reads to decide whether it draws a fight random number -
+// one extra reset made the scripted-freeze replay test diverge (frame 3924:
+// no draw where the recording had one). Afterimage calls are skipped there.
+bool g_inFrozenLate = false;
+unsigned g_frozenAfterSkips = 0;
 constexpr uint32_t kUpdateMaskGlobal = 0x61F78C;  // object update mask (game's netplay stall: 0xFF000002)
 bool g_requestToggle = false;
 unsigned g_frame = 0;      // next sim frame to step
@@ -343,6 +352,14 @@ void FrozenLateUpdate(void* app, float arg);  // defined below
 void ReseedShadows(unsigned frame);
 
 void __fastcall Hook_AppLate(void* self, void* edx, float arg) {
+    if (g_netStalled && (g_frozenUpdate == 2 || g_frozenUpdate == 3)) {  // frozen frame: the whole object update under the stall mask
+        *static_cast<uint32_t*>(GameRva(kUpdateMaskGlobal)) = 0xFF000002;
+        g_inFrozenLate = true;
+        g_appLate(self, edx, arg);
+        g_inFrozenLate = false;
+        *static_cast<uint32_t*>(GameRva(kUpdateMaskGlobal)) = 0;
+        return;
+    }
     if (g_netStalled) {  // netplay freeze: no game frame ran - only keep the draw lists valid
         FrozenLateUpdate(self, arg);
         return;
@@ -400,12 +417,173 @@ __declspec(naked) void __stdcall CallRenderUpdate(void* mgr, float dt) {
 // but the draw lists must stay valid: only the three render managers run,
 // as v8 itself calls them (0x092703: [0x5F8158], [0x5F8154], [0x5F8150],
 // with dt = arg * [app+0x684]).
+// Calls fn: thiscall(self), frame time in xmm1, plain ret (the second set of
+// managers, 0x2CFA50, called by v8 at 0x09287D..).
+__declspec(naked) void __stdcall CallDtFn(void* fn, void* self, float dt) {
+    __asm {
+        mov ecx, [esp + 8]
+        movss xmm1, [esp + 12]
+        call dword ptr [esp + 4]
+        ret 12
+    }
+}
+
+// frozen_update=4: the tail of v8 that keeps the HUD drawn, without v8's
+// game-object loop (whose objects - afterimages and others - ignore the
+// update mask and fed the next battle step on one side only: desyncs):
+//  - the updater list [0x5C5074] (next at +0x0C, flags at +0x70, update =
+//    vfunc +0x0C (dt on the stack)); v8 runs only entries whose flags match
+//    the update mask - here the game's own stall mask 0xFF000002, so only
+//    what the game itself updates while stalled;
+//  - the second set of managers [0x5F8178] (if its +0xA8 object allows),
+//    [0x5F8174], [0x5F8170] (0x2CFA50, thiscall, dt in xmm1).
+constexpr uint32_t kStallMask = 0xFF000002;
+using UpdaterFn = void(__fastcall*)(void* self, void* edx, float dt);
+using Vf0CFn = int(__fastcall*)(void* self, void* edx);
+using Vf28Fn = char(__fastcall*)(void* self, void* edx, int arg);
+unsigned g_frozenTailUpdaters = 0;
+// Which updater types the frozen-frame tail runs (vtable RVA, count), reported
+// at the fight's end: the HUD needs some of them, the afterimage must not run.
+struct TailType {
+    uint32_t vt;
+    unsigned n;
+};
+TailType g_tailTypes[64];
+int g_numTailTypes = 0;
+void NoteTailType(void* u) {
+    static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    uint32_t vt = (uint32_t)(*reinterpret_cast<uintptr_t*>(u) - base);
+    for (int i = 0; i < g_numTailTypes; ++i)
+        if (g_tailTypes[i].vt == vt) {
+            ++g_tailTypes[i].n;
+            return;
+        }
+    if (g_numTailTypes < 64) g_tailTypes[g_numTailTypes++] = {vt, 1};
+}
+void LogTailTypes() {
+    if (!g_numTailTypes) return;
+    char line[1024];
+    int len = 0;
+    for (int i = 0; i < g_numTailTypes && len < (int)sizeof(line) - 32; ++i)
+        len += wsprintfA(line + len, " %06X x%u", g_tailTypes[i].vt, g_tailTypes[i].n);
+    Log("rollback: frozen frames ran these updaters (vtable x calls):%s", line);
+    g_numTailTypes = 0;
+}
+
+void FrozenHudTail(float dt) {
+    auto mask = static_cast<uint32_t*>(GameRva(kUpdateMaskGlobal));
+    *mask = kStallMask;
+    __try {
+        auto u = *static_cast<uint8_t**>(GameRva(0x5C5074));
+        for (int guard = 0; u && reinterpret_cast<uintptr_t>(u) != 1 && guard < 100000; ++guard) {
+            uint8_t* next = *reinterpret_cast<uint8_t**>(u + 0x0C);
+            if (*reinterpret_cast<uint32_t*>(u + 0x70) & kStallMask) {
+                auto vt = *reinterpret_cast<void***>(u);
+                NoteTailType(u);
+                reinterpret_cast<UpdaterFn>(vt[3])(u, nullptr, dt);
+                ++g_frozenTailUpdaters;
+            }
+            u = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    *mask = 0;
+    void* fn2d = GameRva(0x2CFA50);
+    if (auto m = *static_cast<uint8_t**>(GameRva(0x5F8178))) {
+        uint8_t* sub = m + 0xA8;
+        auto vt = *reinterpret_cast<void***>(sub);
+        int v = reinterpret_cast<Vf0CFn>(vt[3])(sub, nullptr);
+        if (!reinterpret_cast<Vf28Fn>(vt[10])(sub, nullptr, v)) CallDtFn(fn2d, m, dt);
+    }
+    if (void* m = *static_cast<void**>(GameRva(0x5F8174))) CallDtFn(fn2d, m, dt);
+    if (void* m = *static_cast<void**>(GameRva(0x5F8170))) CallDtFn(fn2d, m, dt);
+}
+
+}  // namespace
+uintptr_t GuardCharObj(int c);  // g_charObj (defined further down)
+namespace {
+constexpr unsigned kCharGuardBytes = 0x2C00;  // the character object (kCharBytes)
+constexpr unsigned kTrailBegin = 0x900, kTrailEnd = 0x990;
+uint8_t g_charGuard[2][kCharGuardBytes];
+bool g_charGuarded[2];
+struct GuardHit {
+    uint16_t off;
+    unsigned n;
+};
+GuardHit g_guardHits[48];
+int g_numGuardHits = 0;
+unsigned g_trailRestores = 0;
+
+void CharGuardBefore() {
+    for (int c = 0; c < 2; ++c) {
+        g_charGuarded[c] = false;
+        if (!GuardCharObj(c)) continue;
+        __try {
+            memcpy(g_charGuard[c], reinterpret_cast<void*>(GuardCharObj(c)), kCharGuardBytes);
+            g_charGuarded[c] = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+void NoteGuardHit(unsigned off) {
+    off &= ~3u;
+    for (int i = 0; i < g_numGuardHits; ++i)
+        if (g_guardHits[i].off == off) {
+            ++g_guardHits[i].n;
+            return;
+        }
+    if (g_numGuardHits < 48) g_guardHits[g_numGuardHits++] = {(uint16_t)off, 1};
+}
+void CharGuardAfter() {
+    for (int c = 0; c < 2; ++c) {
+        if (!g_charGuarded[c]) continue;
+        auto p = reinterpret_cast<uint8_t*>(GuardCharObj(c));
+        __try {
+            if (memcmp(p, g_charGuard[c], kCharGuardBytes) == 0) continue;
+            for (unsigned o = 0; o < kCharGuardBytes; o += 4)
+                if (memcmp(p + o, g_charGuard[c] + o, 4) != 0) NoteGuardHit(o);
+            if (memcmp(p + kTrailBegin, g_charGuard[c] + kTrailBegin, kTrailEnd - kTrailBegin) != 0) {
+                memcpy(p + kTrailBegin, g_charGuard[c] + kTrailBegin, kTrailEnd - kTrailBegin);
+                ++g_trailRestores;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+void LogCharGuard() {
+    if (g_numGuardHits) {
+        char line[1024];
+        int len = 0;
+        for (int i = 0; i < g_numGuardHits && len < (int)sizeof(line) - 24; ++i)
+            len += wsprintfA(line + len, " +%03X x%u", g_guardHits[i].off, g_guardHits[i].n);
+        Log("rollback: frozen-frame HUD update changed character bytes (offset x times):%s; trail put back %u times",
+            line, g_trailRestores);
+    } else {
+        Log("rollback: frozen-frame HUD update changed no character bytes");
+    }
+    g_numGuardHits = 0;
+    g_trailRestores = 0;
+}
+
 void FrozenLateUpdate(void* app, float arg) {
     float dt = arg * *reinterpret_cast<float*>(static_cast<uint8_t*>(app) + 0x684);
     const uint32_t mgrs[3] = {0x5F8158, 0x5F8154, 0x5F8150};
     for (uint32_t rva : mgrs) {
         void* mgr = *static_cast<void**>(GameRva(rva));
         if (mgr) CallRenderUpdate(mgr, dt);
+    }
+    if (g_frozenUpdate == 4) {
+        // The updaters include the afterimage: its step must not run here
+        // (frozen frames differ between the games - desync at frame 3865).
+        // The layer update still moved the afterimage on (desyncs at 4668 and
+        // 2840 with only LSsLayer running): the characters' bytes are kept
+        // around it - what changed is logged at the fight's end, the trail
+        // (char+0x900..0x990) is put back.
+        CharGuardBefore();
+        g_inFrozenLate = true;
+        FrozenHudTail(dt);
+        g_inFrozenLate = false;
+        CharGuardAfter();
     }
 }
 
@@ -728,11 +906,36 @@ void NoteAfter(int fn) {
     }
     if (g_numAfter < 32) g_after[g_numAfter++] = {(uint8_t)fn, inStep, resim, c[0], c[1], 1};
 }
+// The afterimage's per-frame step (0x22CAE0, thiscall, frame time in xmm1,
+// plain ret): the trail state it advances decides whether the next battle
+// step draws a fight random number (LDisplayAfterImage, draw at 0x22CCDF).
+// A frozen frame's masked object update ran it on one side only - netplay
+// desync at frame 4209. Skipped there; the naked thunk leaves xmm1 alone.
+void* g_afterStepOrig = nullptr;
+__declspec(naked) void Thunk_AfterStep() {
+    __asm {
+        cmp g_inFrozenLate, 0
+        jne skip_step
+        jmp dword ptr [g_afterStepOrig]
+    skip_step:
+        inc g_frozenAfterSkips
+        ret
+    }
+}
+
 void __fastcall Hook_AfterOn(void* self, void* edx) {
+    if (g_inFrozenLate) {
+        ++g_frozenAfterSkips;
+        return;
+    }
     NoteAfter(0);
     g_afterOn(self, edx);
 }
 void __fastcall Hook_AfterReset(void* self, void* edx) {
+    if (g_inFrozenLate) {
+        ++g_frozenAfterSkips;
+        return;
+    }
     NoteAfter(1);
     g_afterReset(self, edx);
 }
@@ -786,6 +989,8 @@ void RollbackInstall(const wchar_t* iniPath) {
     g_gcCatchUpAll = GetPrivateProfileIntW(L"rollback", L"gc_catchup_all", 1, iniPath) != 0;
     g_spriteSkip = GetPrivateProfileIntW(L"rollback", L"sprite_skip", 1, iniPath) != 0;
     g_frozenHud = GetPrivateProfileIntW(L"rollback", L"frozen_hud", 0, iniPath) != 0;
+    g_frozenUpdate = GetPrivateProfileIntW(L"rollback", L"frozen_update", 4, iniPath);
+    Log("rollback: frozen frames run %s", g_frozenUpdate == 0 ? "the render managers only" : g_frozenUpdate == 1 ? "a masked mode update + the render managers" : g_frozenUpdate == 2 ? "a masked mode update + a masked object update (game-style stall)" : g_frozenUpdate == 3 ? "a masked object update only" : "the render managers + v8's HUD tail (stall-mask updaters, 2D managers)");
     Log("rollback: frozen frames %s the battle HUD (frozen_hud)", g_frozenHud ? "update" : "do not update");
     Log("rollback: draw cleanup catch-up for %s, replays %s the characters' sprite pixels", g_gcCatchUpAll ? "all lists" : "textures only",
         g_spriteSkip ? "skip" : "keep");
@@ -801,6 +1006,7 @@ void RollbackInstall(const wchar_t* iniPath) {
         g_replayLate ? "runs" : "skips", g_replayLate ? 1 : 0);
     HookGame(0x22F610, &Hook_AfterOn, &g_afterOn, "afterimage turn-on");
     HookGame(0x22C240, &Hook_AfterReset, &g_afterReset, "afterimage reset");
+    HookGame(0x22CAE0, reinterpret_cast<void*>(&Thunk_AfterStep), &g_afterStepOrig, "afterimage step (frozen frames skip it)");
     g_renderRngAlways = GetPrivateProfileIntW(L"rollback", L"render_rng", 1, iniPath) != 0;
     g_autoTest = GetPrivateProfileIntW(L"rollback", L"auto_test", 1, iniPath) != 0;
     g_diag = GetPrivateProfileIntW(L"rollback", L"diagnostics", 0, iniPath) != 0;
@@ -830,6 +1036,9 @@ void RollbackOnFrame() {
         if (g_loggedBattle && g_renderRngAlways)
             Log("rollback: fight over - %ld drawing-side random-number calls used the private copy", g_redirected);
         if (g_loggedBattle) AudioProbeReport("fight");
+        if (g_loggedBattle) LogTailTypes();
+        if (g_loggedBattle && g_frozenUpdate == 4) LogCharGuard();
+        if (g_loggedBattle) AllocProfHeapReport("at fight end");
         g_loggedBattle = battle;
         g_redirected = 0;
     }
@@ -1236,16 +1445,18 @@ void GcSkippedDraws(unsigned n) {
 // rollbacks (win count, timer, health bar gone for a frame): released early,
 // a HUD texture the next frame would have picked up again had to be reloaded.
 // It is off by default ([rollback] gc_catchup=0). What it was for - the round
-// end where two rounds' character textures no longer fit - is handled here
-// instead, only when it happens: when a Device Heap allocation fails, the
-// allocator sleeps 100 ms and retries forever (0x2FF740 loop, Sleep returns
-// to 0x2FF758). On that Sleep every texture only the cleanup list still holds
-// is released, and the retry finds the memory.
+// end where two rounds' character textures no longer fit - is handled at
+// allocation time instead: RFixedSizeHeap::alloc (0x2FF740) does NOT retry a
+// failed allocation - with the heap lock held it loops Sleep(100) forever
+// (Sleep returns to 0x2FF758, the loop jumps back before the Sleep, never to
+// the malloc). So the textures only the cleanup list still holds are released
+// BEFORE a big Device Heap request that would not fit (PreAllocRelease in
+// allocprof.cpp). Releasing them on the Sleep, as before, came too late.
 using SleepFn = void(WINAPI*)(DWORD);
 SleepFn g_sleep = nullptr;
 unsigned g_oomReleases = 0;
 
-void ReleaseAllWaitingTextures() {
+unsigned ReleaseWaitingTexturesNow() {
     auto lock = static_cast<CRITICAL_SECTION*>(GameRva(kGcLockRva));
     unsigned before = g_gcReleased;
     EnterCriticalSection(lock);
@@ -1262,14 +1473,28 @@ void ReleaseAllWaitingTextures() {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     LeaveCriticalSection(lock);
-    if (g_oomReleases++ < 20)
-        Log("netplay: the Device Heap ran out (round end?) - released %u waiting textures so the allocation can succeed",
-            g_gcReleased - before);
+    return g_gcReleased - before;
+}
+
+void ReleaseAllWaitingTexturesFor(size_t size) {
+    unsigned n = ReleaseWaitingTexturesNow();
+    if (g_oomReleases++ < 40)
+        Log("netplay: Device Heap request of %u KB would not fit - released %u waiting textures first",
+            (unsigned)(size >> 10), n);
+}
+
+void ReleaseAllWaitingTextures() {
+    unsigned n = ReleaseWaitingTexturesNow();
+    if (g_oomReleases++ < 40)
+        Log("netplay: a game heap ran out (the game now waits forever) - released %u waiting textures", n);
 }
 
 void WINAPI Hook_Sleep(DWORD ms) {
     static uintptr_t retryRet = reinterpret_cast<uintptr_t>(GameRva(0x2FF758));
-    if (ms == 100 && reinterpret_cast<uintptr_t>(_ReturnAddress()) == retryRet) ReleaseAllWaitingTextures();
+    if (ms == 100 && reinterpret_cast<uintptr_t>(_ReturnAddress()) == retryRet) {
+        AllocProfNoteRetry();
+        ReleaseAllWaitingTextures();
+    }
     g_sleep(ms);
 }
 
@@ -1474,8 +1699,8 @@ void NetModeUpdate(void* app) {
         HudProbeSetKind(1);
         FrozenHudUpdate();
         HudProbeFrame(1);
-        constexpr bool kStallRunsMaskedUpdate = false;
-        if (kStallRunsMaskedUpdate) {
+
+        if (g_frozenUpdate == 1 || g_frozenUpdate == 2) {  // [rollback] frozen_update: the game's own stall - a masked mode update
             g_netStallThisFrame = true;
             *static_cast<uint32_t*>(GameRva(kUpdateMaskGlobal)) = 0xFF000002;
             g_phase = 1;
@@ -1713,6 +1938,7 @@ void InstallRangeHook() {
 constexpr unsigned kCharBytes = 0x2C00;
 constexpr int kCharRing = 64;
 uintptr_t g_charObj[2] = {};
+uintptr_t GuardCharObj(int c) { return g_charObj[c]; }
 void* g_charBattle = nullptr;
 
 // ---- replays skip the characters' sprite pixel work ------------------------------------------
@@ -2012,9 +2238,13 @@ uintptr_t RollbackRngRedirect(uintptr_t obj, uintptr_t callerEsi, uint32_t retRv
     // 1-in-256 roll at frame 141 started a different UFO in each game and the
     // fight's random sequence split (two-game test, fight 2). Props are scenery,
     // so their draws go to the private generator.
+    // The stage's background manager (BGStageManager, vtable 0x55FCEC; draws
+    // at 0x28A1A2 / 0x28A25B) also draws from the fight's generator on some
+    // stages - and the two games may show different stages: one more draw on
+    // one side at frame 4470 (two-copy test, fight 3). Scenery as well.
     if (obj && g_netActive) {
         uint32_t who = (retRva == 0x34F670 && g_rangeCaller) ? g_rangeCaller : retRva;
-        if (who >= 0x253000 && who < 0x266000) {
+        if ((who >= 0x253000 && who < 0x266000) || (callerEsi && VtableRva(callerEsi) == 0x55FCEC)) {
             uintptr_t alt = SoundRngFor(obj);
             if (alt) {
                 ++g_stageDrawsRedirected;
@@ -2141,4 +2371,15 @@ void AppendCharTrace(unsigned frame) {
     WriteFile(s_file, g_charSnap[slot], sizeof(g_charSnap[slot]), &w, nullptr);
 }
 
+}  // namespace mod
+
+namespace mod {
+// The two fighters' classes (vtable RVAs, P1 then P2), once the netplay driver
+// has found them (frame 20 on); false before.
+bool RollbackCharClasses(uint32_t out[2]) {
+    if (!g_charObj[0] || !g_charObj[1]) return false;
+    out[0] = VtableRva(g_charObj[0]);
+    out[1] = VtableRva(g_charObj[1]);
+    return true;
+}
 }  // namespace mod

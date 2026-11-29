@@ -339,6 +339,45 @@ Steam P2P API). Built in steps, each tested by the user:
   render update in replays; saving every second frame makes it worse. A
   character sprite can show a wrong frame once after a rollback (sprite skip).
 
+**2026-11-28/29 — HUD flicker, long-run hangs, scripted input.**
+
+- **HUD flicker fixed** (`[rollback] frozen_update=4`): frozen frames (stall
+  or time-sync wait) now also run the HUD's sprite-layer updaters
+  (`LSsLayer`, list `0x5C5074`) and the 2D managers. The afterimage step is
+  skipped meanwhile, and a guard copies both character objects before that
+  update and puts the afterimage trail back afterwards; at every fight end it
+  logs which character bytes the update changed (so far: none).
+- **Scripted input for the two-copy test** (`[netplay] local_input=2/3`):
+  each copy plays its side's inputs from a `.bsr` replay (2) or mashes random
+  input states taken from it, each held 1..`input_hold_max` frames, seeded by
+  `input_seed` (3). Same seeds give the same fights every run, which makes a
+  desync or hang reproducible.
+- **More draws off the fight's generator:** the stage background manager
+  (`BGStageManager`, vtable `0x55FCEC`) drew from it on one side only.
+- **Music heap hang after a fight:** the stage music is one sound object
+  stopped and played again each round. A rollback across such a restart
+  stopped the new play but kept the reference the restored memory held for
+  the old one, so the 40 MB track was never freed and the next screen's music
+  didn't fit the 64 MB BGM heap. Fixed in `CollectReleases` (a sound counts
+  as "still the same play" only if it started before the save). (A first fix
+  went into the `audio_keep_newer` path, which netplay doesn't use.)
+- **Device Heap hang mid-fight:** reading the allocator from the stuck game
+  showed `0x2FF740` does **not** retry a failed allocation — it holds the heap
+  lock and sleeps forever. The texture release on that Sleep (item 2 above)
+  therefore never helped; 42 waiting 8 MB textures were found freed in a
+  stuck game with a 183 MB hole. Now big Device Heap requests that would not
+  fit release the waiting textures *first* (`PreAllocRelease`, allocprof.cpp).
+- **Fight-end heap report:** in use / free inside (largest hole) / untouched
+  top for all four heaps. Over 4 fights nothing grows.
+- **Different stages per player cause desyncs.** Three desyncs (frames 4094,
+  4470, 8842) all came with a different stage in each copy; two of them were
+  a round-start voice roll (`0x1B24EF`) one copy made a frame earlier. With
+  the same stage in both copies the same seeded fights ran 4 in a row
+  (8095–15350 frames) with 0 desyncs. Netplay must use one stage for both
+  players.
+- **Result (2026-11-29):** 4 fights in a row, same stage, random mashing,
+  150 ms simulated link: 0 desyncs, no hang, music and textures freed.
+
 ---
 
 ## 4. What we learned about the engine
@@ -551,8 +590,9 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
   Steam P2P is not implemented (UDP only); tested on one PC.
 - Frame rate under heavy rollback: median ~53 fps, dips to ~30–40 (a load
   ~4.7 ms, a replayed frame ~0.8 ms, a save ~2.5 ms).
-- The HUD flickers on rollbacks; a character sprite can be wrong for one
-  frame after a rollback.
+- A character sprite can be wrong for one frame after a rollback. Both
+  players must pick the same stage (a different stage desyncs at round
+  starts); stage choice is not synced yet.
 - Diagnostics from the desync and crash hunts are still built in (heap
   check, allocation/thread/HUD probes, character dumps, round-state log).
 
@@ -565,6 +605,8 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
    Optional: shrink the 1.2 GB shadow.
 3. **Phase 6 — netplay** (in progress): driver, simulated link, UDP two-copy
    test, time sync, checksums, menu macro, cross-process sync and stability
-   at 150 ms are done. Next: the HUD flicker (suspect: GPU contents not
-   restored by loads in netplay), the one-frame sprite glitch, removing the
-   diagnostics, then Steam P2P (lobbies, invites), then 60 fps at 150–200 ms.
+   at 150 ms, the HUD flicker, scripted test input and the long-run memory
+   hangs are done. Next: sync the stage choice (or force one stage), the
+   afterimage desync if it returns, the one-frame sprite glitch, removing
+   the diagnostics, then Steam P2P (lobbies, invites), then 60 fps at
+   150–200 ms.
