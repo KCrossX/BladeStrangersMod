@@ -10,6 +10,8 @@ namespace mod {
 void AllocProfInstall();
 // Called on the allocator's retry Sleep: logs (once) the request that failed.
 void AllocProfNoteRetry();
+// Size of the newest music track of 8 MB or more: at a fight end, identifies its stage.
+unsigned AllocProfLastBgmKb();
 // Main-heap allocations made with the audio lock held go to the game's CRT
 // heap instead (outside every snapshot). Report logs counts and callers.
 void AllocProfSetAudioPrivate(bool on);

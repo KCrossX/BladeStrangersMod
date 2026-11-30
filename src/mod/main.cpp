@@ -4,6 +4,8 @@
 #include "arena.h"
 #include "audio.h"
 #include "frameprof.h"
+#include "fightprof.h"
+#include "glfast.h"
 #include "locktrack.h"
 #include "macro.h"
 #include "window.h"
@@ -104,6 +106,7 @@ bool KeyPressed(int vk) {
 
 // Called once per presented frame, on the render thread.
 void OnFrame() {
+    GlFastOnFrame();
     ++g_frame;
     ++g_framesSinceStat;
 
@@ -174,9 +177,80 @@ namespace {
 // rendering and the rest of its main loop.
 LONGLONG g_lastSwapEnd = 0;
 int g_slowLogs = 0;
+
+// Per-fight frame times (any fight: offline versus, training, netplay), for
+// a baseline to compare netplay against. Present-to-present intervals in a
+// 0.25 ms histogram up to 100 ms, plus the average time per part of the frame.
+struct FightFrames {
+    unsigned hist[401];
+    unsigned n;
+    double sum, max;
+    double parts[kProfSlots];
+    LONGLONG start;
+    bool net;  // a netplay session ran during the fight
+};
+FightFrames g_ff;
+bool g_ffIn = false;
+
+double FfPercentile(double p) {  // frame time (ms) that p of the frames stay under
+    unsigned want = (unsigned)(p * g_ff.n), seen = 0;
+    for (int i = 0; i <= 400; ++i) {
+        seen += g_ff.hist[i];
+        if (seen > want) return (i + 1) * 0.25;
+    }
+    return 100.0;
+}
+
+void FfReport() {
+    if (g_ff.n < 120) return;
+    GlFastReport(g_ff.n);
+    GlFastUploadReport(g_ff.n);
+    double secs = double(FrameProfNow() - g_ff.start) / double(g_frameProfFreq.QuadPart);
+    unsigned over17 = 0, over20 = 0, over25 = 0, over33 = 0;
+    for (int i = 0; i <= 400; ++i) {
+        double ms = i * 0.25;
+        if (ms >= 17.5) over17 += g_ff.hist[i];
+        if (ms >= 20.0) over20 += g_ff.hist[i];
+        if (ms >= 25.0) over25 += g_ff.hist[i];
+        if (ms >= 33.25) over33 += g_ff.hist[i];
+    }
+    double n = g_ff.n;
+    Log("frame times (%s fight, stage music %u KB): %u frames in %.1f s = %.2f fps | avg %.2f ms, median %.2f, 95%% %.2f, 99%% %.2f, "
+        "max %.1f | frames over 17.5 ms %u (%.1f%%), over 20 ms %u, over 25 ms %u, over 33 ms %u",
+        g_ff.net ? "netplay" : "local", AllocProfLastBgmKb(), g_ff.n, secs, n / secs, g_ff.sum / n, FfPercentile(0.5),
+        FfPercentile(0.95), FfPercentile(0.99), g_ff.max, over17, 100.0 * over17 / n, over20, over25, over33);
+    Log("frame times: avg per frame - mode update %.2f, object update %.2f, mod per-frame %.2f, pacing wait %.2f, "
+        "SwapBuffers %.2f, other (game rendering etc.) %.2f ms",
+        g_ff.parts[kProfModeUpdate] / n, g_ff.parts[kProfObjUpdate] / n, g_ff.parts[kProfOnFrame] / n,
+        g_ff.parts[kProfPacing] / n, g_ff.parts[kProfSwap] / n,
+        (g_ff.sum - g_ff.parts[kProfModeUpdate] - g_ff.parts[kProfObjUpdate] - g_ff.parts[kProfOnFrame] -
+         g_ff.parts[kProfPacing] - g_ff.parts[kProfSwap]) / n);
+}
+
+void FfNote(double interval, LONGLONG now) {
+    bool in = BattleCurrent() != nullptr;
+    if (in && !g_ffIn) {
+        memset(&g_ff, 0, sizeof(g_ff));
+        g_ff.start = now;
+    } else if (!in && g_ffIn) {
+        FfReport();
+    }
+    g_ffIn = in;
+    if (!in || interval <= 0) return;
+    int b = (int)(interval / 0.25);
+    ++g_ff.hist[b > 400 ? 400 : b];
+    ++g_ff.n;
+    g_ff.sum += interval;
+    g_ff.net = g_ff.net || NetplaySessionActive();
+    if (interval > g_ff.max) g_ff.max = interval;
+    for (int i = 0; i < kProfSlots; ++i) g_ff.parts[i] += g_frameProf[i];
+}
+
 void ReportFrame() {
     LONGLONG now = FrameProfNow();
     double interval = g_lastSwapEnd ? 1000.0 * double(now - g_lastSwapEnd) / double(g_frameProfFreq.QuadPart) : 0;
+    FfNote(interval, now);
+    FightProfFrameEnd(interval, BattleCurrent() != nullptr, AllocProfLastBgmKb());
     if (interval > 0 && BattleCurrent()) {  // overlay FPS graph: one sample per presented frame
         double fps = 1000.0 / interval;
         OverlayPushFps((float)(fps > 120 ? 120 : fps));
@@ -230,9 +304,11 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW(nullptr, ini, MAX_PATH);
     if (wchar_t* slash = wcsrchr(ini, L'\\')) lstrcpyW(slash + 1, L"bsmod.ini");
     bool console = GetPrivateProfileIntW(L"debug", L"console", 1, ini) != 0;
+    bool profileFight = GetPrivateProfileIntW(L"debug", L"profile_fight", 0, ini) != 0;
     g_padEnabled = GetPrivateProfileIntW(L"hotkeys", L"pad", 1, ini) != 0;
 
     LogInit(console);
+    FightProfInit(profileFight);
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceFrequency(&g_frameProfFreq);
     QueryPerformanceCounter(&g_lastStat);
@@ -271,6 +347,8 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     GlJournalInstall();
     TaskGateInstall();
     TexBackupInstall();
+    GlFastInstall(ini);  // before the profile probe, so the probe sees (and times) the cached answers
+    if (profileFight) FightProfGlInstall();
     SaveStateConfigure(ini);
     LatencyConfigure(ini);
     PacingInstall(ini);

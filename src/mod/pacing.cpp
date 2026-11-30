@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "frameprof.h"
+#include "fightprof.h"
 #include "hooks.h"
 #include "log.h"
 #include "rva.h"
@@ -101,7 +102,9 @@ void __fastcall Hook_Sleep(int ms, int edx) {
     void* ret = _ReturnAddress();
     if (g_applied == 1 && (ret == GameRva(rva::kFramePacingSleepRet) || ret == GameRva(rva::kFramePacingSleepRet2))) {
         LONGLONG t = FrameProfNow();
+        FightProfSetWaiting(true);
         PreciseWait();
+        FightProfSetWaiting(false);
         FrameProfAdd(kProfPacing, t);
         return;
     }

@@ -16,6 +16,7 @@
 #include "stability.h"
 #include "taskgate.h"
 #include "texbackup.h"
+#include "glfast.h"
 #include "glstate.h"
 #include "bufbackup.h"
 #include "snap2.h"
@@ -1212,6 +1213,7 @@ bool SaveStateLoad() {
     if (g_audioLive) AudioAfterLoad();  // releases lost by the restore (threads running again)
     GlJournalOnLoad();
     TexBackupOnLoad();
+    GlFastForgetTextures();
     BufBackupOnLoad();
     GlStateRestore();   // last: the texture restore above rebinds textures
     BattleSetFrameCount(g_state.battleFrame);

@@ -1810,7 +1810,9 @@ void __fastcall Hook_ModeUpdate(void* self, void* edx) {
         return;
     }
     g_phase = 1;
+    LONGLONG t0 = FrameProfNow();
     g_modeUpdate(self, edx);
+    FrameProfAdd(kProfModeUpdate, t0);
     g_phase = 0;
 }
 

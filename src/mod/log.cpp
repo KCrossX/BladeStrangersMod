@@ -18,6 +18,14 @@ void LogInit(bool console) {
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     wchar_t* slash = wcsrchr(path, L'\\');
     if (slash) lstrcpyW(slash + 1, L"bsmod.log");
+    // The previous run's log is kept as bsmod.prev.log (a restart used to
+    // overwrite results that were not read yet).
+    if (slash) {
+        wchar_t prev[MAX_PATH];
+        lstrcpyW(prev, path);
+        lstrcpyW(prev + (slash + 1 - path), L"bsmod.prev.log");
+        MoveFileExW(path, prev, MOVEFILE_REPLACE_EXISTING);
+    }
     g_file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
 

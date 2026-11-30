@@ -378,6 +378,62 @@ Steam P2P API). Built in steps, each tested by the user:
 - **Result (2026-11-29):** 4 fights in a row, same stage, random mashing,
   150 ms simulated link: 0 desyncs, no hang, music and textures freed.
 
+**2026-11-30 — offline rendering cost.**
+
+- **Measuring:** every fight end logs frame times (percentiles, frames over
+  17.5/20/25/33 ms, time per part of the frame) tagged with the stage (its
+  music track size; training 10.3 MB); the previous log is kept as
+  `bsmod.prev.log`. `[debug] profile_fight=1` samples the game thread
+  (~1000/s, outside the pacing wait) and counts GL calls and texture
+  uploads. Comparisons use one recorded fight replayed (`[netplay] mode=3`)
+  on each stage - identical to the frame (checksums match the recording).
+- **What it found:** the game thread mostly *waited* on the NVIDIA driver's
+  own thread, at whichever call forced a sync: 64-108 `glGetFloatv`
+  (max anisotropy, a constant) per frame, ~20 `glGetError`, 150-390 shader
+  location lookups, 8-14 `glCheckFramebufferStatus`; the heavier stages made
+  more of them. And character sprite pages (1024x2048 / 512x1024 BGRA) are
+  re-uploaded whole each time a sprite frame is decoded into one - ~0.5 per
+  frame, 4.2 / 1.2 ms each, 84 % with pixels already sent before (the
+  game's sprite cache of 16 pages per character thrashes), the sprite
+  covering only 16-25 % of the page.
+- **Fixes (`[render]`, all on by default):** `cache_constants`,
+  `skip_gl_errors`, `cache_locations` (extension pointers swapped in the
+  game's .data globals; cleared on any link/delete), `cache_fbo_status`
+  (per framebuffer, dropped on attach/delete), `partial_uploads` (only the
+  rows from the first to the last non-empty one, with the previous sprite's
+  rows, via glTexSubImage2D; first fill and anything else whole).
+- **Offline baseline (same replayed fight, profiler off):**
+
+  | | first measurement | now |
+  |---|---|---|
+  | game drawing per frame, training / heaviest stage | 3.7 / 4.7 ms | 1.8 / 2.1 ms |
+  | frames over 20 ms, training / heaviest stage | ~1600 / ~1600 of 8094 | 452 / 628 |
+  | 99 % of frames under | 23.75 ms | 22.75 ms |
+
+  Average fps stays ~59.5 (the 60 fps cap). The remaining slow frames are
+  mostly the leftover upload cost and frame pacing; the heavy stage keeps a
+  small extra cost (~0.3 ms drawing).
+- **Netplay, first numbers with these fixes** (two copies, same stage, 150 ms
+  simulated link): 52-56 fps, game drawing 2.1-3.4 ms, the mode update
+  (rollbacks + saves) 4.2-5.3 ms per frame, ~5-8 % of frames over 33 ms.
+  Partial uploads work in netplay once rollback loads stopped resetting
+  their tracking (only F2 loads do; GL contents are not restored by
+  rollbacks). Scripted mashing (`local_input=3`) is now reseeded per fight,
+  so every fight of a session repeats run to run.
+- **Round transitions are not deterministic between the copies (open).**
+  Same stage, same inputs, 0 desyncs in fight 1 - yet the round state
+  (`[settings+0x18874]`: 0 in play, 2 KO / intro, 1 round call) went 2 -> 1
+  at frame 4466 in one copy and 4467 in the other (offline replay: 4467).
+  In fight 2 the gap was 4 frames (3004 vs 3008 after a KO at 2543 in both),
+  and the round-start voice roll (`0x1B24EF`) fell 4 frames apart: 10
+  checksum mismatches, then both ended on the same frame. So the length of
+  the KO-to-next-round stretch depends on something outside the fight
+  state - the round-start loading (32 character pages, the 0.6-0.8 s hitch)
+  or a sound's real playing time are the suspects. This, not the stage, is
+  likely behind the "different stage" desyncs (a heavier stage only loads
+  longer). Next: find what ends state 2, and make it depend on fight frames
+  only (or hold rollbacks/advance across the transition).
+
 ---
 
 ## 4. What we learned about the engine
@@ -606,7 +662,12 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
 3. **Phase 6 — netplay** (in progress): driver, simulated link, UDP two-copy
    test, time sync, checksums, menu macro, cross-process sync and stability
    at 150 ms, the HUD flicker, scripted test input and the long-run memory
-   hangs are done. Next: sync the stage choice (or force one stage), the
-   afterimage desync if it returns, the one-frame sprite glitch, removing
-   the diagnostics, then Steam P2P (lobbies, invites), then 60 fps at
-   150–200 ms.
+   hangs are done. For now both players use the same stage (a stage lock);
+   other areas come first: the afterimage desync if it returns, the
+   one-frame sprite glitch, removing the diagnostics, then a steady 60 fps
+   at 150–200 ms, then Steam P2P (lobbies, invites).
+4. **Later — each player picks their own stage**, independent of the
+   opponent. Plan: record fights on the training stage, replay them
+   (`[netplay] mode=3`, which compares every frame's checksum) on each other
+   stage, and fix whatever the stage changes in the fight state until every
+   recording plays back identically on every stage.

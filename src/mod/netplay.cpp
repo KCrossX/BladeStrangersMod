@@ -875,6 +875,18 @@ uint32_t g_inRng = 1;
 int g_holdMax = 12;
 In g_held = {};
 int g_heldLeft = 0;
+uint32_t g_inSeed = 1;
+unsigned g_inFight = 0;  // fights started this session (reseeds per fight)
+
+// Each fight starts its own sequence (seed, fight number, side): fight N is
+// the same fight in every run. Carrying the generator over from the previous
+// fight made fight 2 depend on how many frames ran around fight 1's end.
+void ReseedInputs() {
+    g_inRng = (g_inSeed * 2654435761u) ^ (uint32_t)g_side * 0x9E3779B9u ^ (g_inFight * 0x85EBCA6Bu);
+    if (!g_inRng) g_inRng = 1;
+    g_heldLeft = 0;
+    g_held = {};
+}
 
 uint32_t InRand() {
     uint32_t x = g_inRng;
@@ -891,8 +903,8 @@ bool LoadInputSource(uint32_t seed) {
     g_rep = nullptr;
     g_repN = g_repCap = 0;
     g_repHdr = {};
-    g_inRng = (seed * 2654435761u) ^ (uint32_t)g_side * 0x9E3779B9u;
-    if (!g_inRng) g_inRng = 1;
+    g_inSeed = seed;
+    ReseedInputs();
     return true;
 }
 
@@ -1155,6 +1167,11 @@ bool NetplayBeginFight() {
     g_sent = g_lost = 0;
     Log("netplay: fight %u started - local P%d input %p (slot %d), remote P%d input %p (slot %d)", g_fightId, g_side, p1,
         s1, 3 - g_side, p2, s2);
+    if (g_mode == 2 && g_localSource == 3) {
+        ReseedInputs();
+        Log("netplay: random input for fight %u of this session (seed %u)", g_inFight + 1, g_inSeed);
+        ++g_inFight;
+    }
     return true;
 }
 

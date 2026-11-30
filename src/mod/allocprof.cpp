@@ -308,6 +308,7 @@ void NoteForeign(void* heap, const char* what, size_t size, void* ret) {
 // allocation. Logs big blocks (>= 1 MB) allocated and freed during a netplay
 // session, with the call chain.
 volatile LONG g_bigAllocs = 0, g_bigFrees = 0;
+unsigned g_lastBgmKb = 0;  // newest music track of 8 MB or more (at a fight end: the stage music; training 10.3 MB)
 void* g_bigLive[512];
 int g_numBigLive = 0;
 // Return addresses into game.exe found on the stack (the game's code has no
@@ -360,6 +361,7 @@ constexpr int kBgmHeapId = 2;  // music tracks: logged in and out of netplay
 
 void NoteBigAlloc(void* heap, size_t size, void* r) {
     if (size < 0x100000 || (!NetplaySessionActive() && HeapId(heap) != kBgmHeapId)) return;
+    if (HeapId(heap) == kBgmHeapId && size >= 0x800000) g_lastBgmKb = (unsigned)(size >> 10);
     LONG n = InterlockedIncrement(&g_bigAllocs);
     EnterCriticalSection(&g_lock);
     if (r && g_numBigLive < 512) g_bigLive[g_numBigLive++] = r;
@@ -506,6 +508,7 @@ void Report();
 }  // namespace
 
 void AllocProfNoteRetry() { NoteAllocRetryImpl(); }
+unsigned AllocProfLastBgmKb() { return g_lastBgmKb; }
 
 void AllocProfInstall() {
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
