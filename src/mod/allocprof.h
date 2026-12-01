@@ -21,6 +21,8 @@ bool AllocProfInMain(const void* p);  // inside the Main heap's arena
 uintptr_t HeapHighWater(void* heap);
 // Logs how full each of the four game heaps is (in use, free inside, top).
 void AllocProfHeapReport(const char* when);
+// Big Device Heap blocks still allocated, by call chain (fight-end leak check).
+void AllocProfLeakReport();
 // Describes the tracked Main block containing addr (caller, mode, phase).
 bool AllocProfDescribe(uintptr_t addr, char* out, int n);
 

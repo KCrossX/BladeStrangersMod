@@ -250,16 +250,67 @@ bool ChannelPlaying(int idx);
 // play (0x298240) and its voices apparently wait for those to go: after a
 // few dozen rollbacks characters stopped speaking. Loads replay the lost
 // releases (AudioAfterLoad).
+//
+// Two kinds of object outside the restored memory hold a reference to a
+// sound's data: the channel ([ch+4], with the playing-instance counters) and
+// the channel's XAudio2 voice object ([ch+0x28], vtable 0x566390; it holds
+// [impl+4] from its creation, kept across later plays on that channel until
+// the channel is stopped, 0x2FDE10). References these holders dropped between
+// the save and the load come back with the restored counts, so each save
+// lists every holder, and a load gives back the ones no longer held. Only
+// the channel's was handled before: each rollback that stopped a voice object
+// left its first sound's data (and the character's whole voice bank, 17.5 MB)
+// with one reference nobody held - out of memory around the 9th fight.
+struct Holder {
+    uintptr_t data;
+    uint8_t kind;  // 0 channel (reference + instance counters), 1 voice object (reference)
+};
+constexpr int kMaxHolders = 64;
+struct Holders {
+    int n;
+    Holder h[kMaxHolders];
+};
 struct SaveSet {
     int epoch;
     int n;
     uintptr_t data[32];
     int8_t ch[32];
+    Holders held;
 };
 SaveSet g_saveSets[16];  // by epoch % 16
-uintptr_t g_toRelease[32];
+Holder g_toRelease[kMaxHolders];
 int g_numToRelease = 0;
-unsigned g_statReleased = 0, g_statReleaseBad = 0, g_statRestartedAtSave = 0;
+int g_loadTarget = -1;  // epoch of the save being loaded (set before the load's copy)
+unsigned g_statReleased = 0, g_statReleaseBad = 0, g_statRestartedAtSave = 0, g_statImplReleased = 0,
+         g_statHeldNew = 0;
+Holders g_heldAtCopy;
+bool g_haveHeldAtCopy = false;
+
+// Every sound-data reference the channels and their voice objects hold now.
+// Reads only (no locks): also runs while the other threads are suspended.
+void CaptureHolders(Holders& out) {
+    out.n = 0;
+    BYTE* mgr = Manager();
+    if (!mgr) return;
+    static uintptr_t implVt = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + 0x566390;
+    BYTE* seen[32];
+    int nSeen = 0;
+    for (int i = 0; i < 32; ++i) {
+        BYTE* ch = *reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * i);
+        if (!ch) continue;
+        bool dup = false;
+        for (int k = 0; k < nSeen; ++k) dup |= seen[k] == ch;
+        if (dup) continue;
+        seen[nSeen++] = ch;
+        uintptr_t d = *reinterpret_cast<uintptr_t*>(ch + 4);
+        if (d && out.n < kMaxHolders) out.h[out.n++] = {d, 0};
+        BYTE* impl = *reinterpret_cast<BYTE**>(ch + 0x28);
+        if (impl && *reinterpret_cast<uintptr_t*>(impl) == implVt) {
+            uintptr_t di = *reinterpret_cast<uintptr_t*>(impl + 4);
+            if (di && out.n < kMaxHolders) out.h[out.n++] = {di, 1};
+        }
+    }
+}
 
 // Sound data a channel is playing ([ch+4]), or 0.
 uintptr_t ChannelData(int idx) {
@@ -280,27 +331,51 @@ void AudioOnSave() {
         s.ch[s.n] = (int8_t)i;
         s.data[s.n++] = d;
     }
+    // The holders as the save's copy saw them (AudioHoldersAtCopy, audio lock
+    // held - the end of a sound changes them under that lock).
+    if (g_haveHeldAtCopy) s.held = g_heldAtCopy;
+    else CaptureHolders(s.held);
+    g_haveHeldAtCopy = false;
 }
 
-// Before a load to save `target`: sounds playing at that save that are no
-// longer playing (or replaced) have finished since; the restore undid what
-// finishing did to their sound data.
+void AudioHoldersAtCopy() {
+    CaptureHolders(g_heldAtCopy);
+    g_haveHeldAtCopy = true;
+}
+
+void CollectReleases(int target);
+void AudioHoldersAtLoad() {
+    if (g_loadTarget < 0) return;
+    CollectReleases(g_loadTarget);
+    g_loadTarget = -1;
+}
+
+// During a load's copy (other threads suspended, after AudioStopNewerThan
+// stopped the newer sounds): every reference held at the target save that is
+// not held now was dropped since - by a sound that ended, a stopped channel
+// or a destroyed voice object - and the restore brought it back. The same data
+// held again since (the stage music: one sound data, stopped and played again
+// each round) counts as held only if that newer play survived the stops.
 void CollectReleases(int target) {
     g_numToRelease = 0;
     const SaveSet& s = g_saveSets[target % 16];
     if (s.epoch != target) return;
-    for (int k = 0; k < s.n; ++k) {
-        // Still the same play: same data, started before the save. The same
-        // data started again since (the stage music: one sound data, stopped
-        // and played again each round) is a newer play that AudioStopNewerThan
-        // stops; the play that was running at the save has ended all the same,
-        // and the restored count still holds its reference. Skipping it leaked
-        // one reference per such rollback: the track (up to 40 MB of the 64 MB
-        // music heap) was never freed and the next screen's music didn't fit.
-        if (ChannelData(s.ch[k]) == s.data[k] && g_chanStamp[s.ch[k]] < target) continue;
-        if (ChannelData(s.ch[k]) == s.data[k]) ++g_statRestartedAtSave;
-        if (g_numToRelease < 32) g_toRelease[g_numToRelease++] = s.data[k];
+    Holders now;
+    CaptureHolders(now);
+    bool used[kMaxHolders] = {};
+    for (int k = 0; k < s.held.n; ++k) {
+        const Holder& h = s.held.h[k];
+        bool still = false;
+        for (int j = 0; j < now.n && !still; ++j) {
+            if (!used[j] && now.h[j].data == h.data && now.h[j].kind == h.kind) used[j] = still = true;
+        }
+        if (still) continue;
+        if (g_numToRelease < kMaxHolders) g_toRelease[g_numToRelease++] = h;
     }
+    // Held now but not at the save: a newer play that was not stopped (should
+    // not happen - AudioStopNewerThan stops those). Counted only.
+    for (int j = 0; j < now.n; ++j)
+        if (!used[j]) ++g_statHeldNew;
 }
 
 // Replays, on the restored sound data, what a channel's end does to it: the
@@ -314,17 +389,21 @@ int AudioAfterLoad() {
     auto instLock = static_cast<CRITICAL_SECTION*>(GameRva(rva::kSoundInstanceLock));
     int done = 0;
     for (int k = 0; k < g_numToRelease; ++k) {
-        uintptr_t obj = g_toRelease[k];
+        uintptr_t obj = g_toRelease[k].data;
         if (*reinterpret_cast<uintptr_t*>(obj) != vt || *reinterpret_cast<LONG*>(obj + 4) <= 0) {
             ++g_statReleaseBad;
             continue;
         }
-        EnterCriticalSection(instLock);
-        for (int off = 0x3C; off <= 0x40; off += 4) {
-            LONG* c = reinterpret_cast<LONG*>(obj + off);
-            if (*c > 0) --*c;
+        if (g_toRelease[k].kind == 0) {  // a channel's: its end also decrements the instance counters
+            EnterCriticalSection(instLock);
+            for (int off = 0x3C; off <= 0x40; off += 4) {
+                LONG* c = reinterpret_cast<LONG*>(obj + off);
+                if (*c > 0) --*c;
+            }
+            LeaveCriticalSection(instLock);
+        } else {
+            ++g_statImplReleased;
         }
-        LeaveCriticalSection(instLock);
         // The game's own release (as at the end of play, 0x2F5E07).
         EnterCriticalSection(lock);
         LONG left = --*reinterpret_cast<LONG*>(obj + 4);
@@ -343,7 +422,8 @@ int AudioAfterLoad() {
 int AudioStopNewerThan(int back) {
     BYTE* mgr = Manager();
     int target = g_epoch - back;
-    CollectReleases(target);
+    g_numToRelease = 0;
+    g_loadTarget = target;  // releases are collected in the load's copy (AudioKeepCapture)
     int stopped = 0;
     if (mgr) {
         auto stop = reinterpret_cast<ChannelStopFn>(GameRva(rva::kAudioChannelStop));
@@ -548,6 +628,12 @@ void AudioProbeReport(const char* what) {
             "skipped (not sound data any more)",
             g_statReleased, g_statReleaseBad);
         g_statReleased = g_statReleaseBad = 0;
+    }
+    if (g_statImplReleased || g_statHeldNew) {
+        Log("audio through loads: %u of those were voice objects' references (destroyed since the save), %u "
+            "references held now but not at the save (left alone)",
+            g_statImplReleased, g_statHeldNew);
+        g_statImplReleased = g_statHeldNew = 0;
     }
     if (g_statRestartedAtSave) {
         Log("audio through loads: %u of those were sounds playing at the save and started again since "

@@ -38,6 +38,7 @@ int g_localPort = 7000;  // [netplay] port
 char g_remoteHost[64] = "127.0.0.1";
 int g_remotePort = 7001;  // [netplay] remote = host:port
 unsigned g_fightId = 0;   // fights started in netplay; packets of other fights are dropped (UDP)
+bool g_peerJoined = false;  // a packet of this fight came from the other game (it reached this fight too)
 int g_delay = 2;         // input delay (frames)
 int g_latencyMs = 60;    // simulated one-way latency
 int g_jitterMs = 10;     // + random 0..jitter per packet
@@ -669,6 +670,27 @@ bool ScriptedFreeze(unsigned frame) {
     return true;
 }
 
+// Real-time disturbance ([replay] disturb_every > 0, mode 3): on average every
+// that many frames the game thread sleeps 1..disturb_max_ms before the frame
+// (seeded, disturb_seed). Audio, loading and the frame clock run on while the
+// fight does not, as with a slow PC or a stall - anything in the fight that
+// follows real time instead of fight frames then shows up as a DIVERGED
+// replay. Catch-up frames (two updates, one draw) happen as in netplay.
+int g_dsEvery = 0, g_dsMax = 40;
+uint32_t g_dsRng = 1;
+unsigned g_dsCount = 0, g_dsMs = 0;
+void ScriptedDelay(unsigned frame) {
+    if (g_dsEvery <= 0 || frame < 16) return;
+    g_dsRng ^= g_dsRng << 13;
+    g_dsRng ^= g_dsRng >> 17;
+    g_dsRng ^= g_dsRng << 5;
+    if (g_dsRng % (uint32_t)g_dsEvery != 0) return;
+    int ms = 1 + (int)((g_dsRng >> 8) % (uint32_t)g_dsMax);
+    ++g_dsCount;
+    g_dsMs += ms;
+    Sleep(ms);
+}
+
 uint32_t RbRand() {
     g_rbRng ^= g_rbRng << 13;
     g_rbRng ^= g_rbRng >> 17;
@@ -956,6 +978,12 @@ void NetplayInstall(const wchar_t* ini) {
         g_fzEvery = GetPrivateProfileIntW(L"replay", L"rollback_freeze_every", 0, ini);
         g_fzMax = GetPrivateProfileIntW(L"replay", L"rollback_freeze_max", 4, ini);
         if (g_fzMax < 1) g_fzMax = 1;
+        g_dsEvery = GetPrivateProfileIntW(L"replay", L"disturb_every", 0, ini);
+        g_dsMax = GetPrivateProfileIntW(L"replay", L"disturb_max_ms", 40, ini);
+        if (g_dsMax < 1) g_dsMax = 1;
+        g_dsRng = (uint32_t)GetPrivateProfileIntW(L"replay", L"disturb_seed", 1, ini) * 2654435761u | 1;
+        if (g_mode == 3 && g_dsEvery > 0)
+            Log("replay: real-time disturbance - a pause of 1..%d ms every ~%d frames", g_dsMax, g_dsEvery);
         if (g_mode == 3 && g_fzEvery > 0) Log("replay: frozen frames - a burst of 1..%d every ~%d frames", g_fzMax, g_fzEvery);
         if (g_rbEvery < 1) g_rbEvery = 1;
         if (g_rbLag < 1) g_rbLag = 1;
@@ -1091,6 +1119,7 @@ void NetplayNoteChecksum(unsigned frame, uint32_t value, uint32_t charHash) {
 
 bool NetplayEnabled() { return g_mode != 0; }
 bool NetplaySessionActive() { return g_session; }
+bool NetplayPeerJoined() { return g_peerJoined; }
 void* NetplayLocalInput() { return g_localIn; }
 void* NetplayRemoteInput() { return g_remoteIn; }
 float NetplayPingMs() { return g_ping; }
@@ -1116,6 +1145,7 @@ bool NetplayBeginFight() {
         s2 = ts;
     }
     ++g_fightId;
+    g_peerJoined = false;
     g_mainTid = GetCurrentThreadId();
     memset(g_ck, 0, sizeof(g_ck));
     for (Ck& c : g_ck) c.frame = -1;
@@ -1188,7 +1218,9 @@ void NetplayEndFight(const char* why) {
             Log("replay: playback ended at frame %d - DIVERGED from the recording at frame %d", g_lastLatched, g_repDiverged);
         else
             Log("replay: playback ended at frame %d - all %d checked frames matched the recording", g_lastLatched, g_repMatched);
-        if (g_rbTest || g_fzEvery > 0) Log("replay: test - %u scripted rollbacks, %u scripted frozen frames", g_rbForced, g_fzFrames);
+        if (g_rbTest || g_fzEvery > 0 || g_dsEvery > 0)
+            Log("replay: test - %u scripted rollbacks, %u scripted frozen frames, %u pauses (%u ms in all)", g_rbForced,
+                g_fzFrames, g_dsCount, g_dsMs);
     } else {
         RecordUpTo(g_lastLatched);  // the frames not final yet: as the fight last ran them
         WriteReplayFile();
@@ -1209,6 +1241,7 @@ int NetplayPoll(unsigned nextFrame) {
     uint8_t pkt[kMaxPacket];
     int len;
     while ((len = Recv(pkt)) > 0) {
+        g_peerJoined = true;  // Recv drops other fights' packets
         if (pkt[0] == kPktPing && g_mode == 2 && len >= 9) {
             pkt[0] = kPktPong;
             Send(pkt, 9);
@@ -1249,7 +1282,10 @@ int NetplayPoll(unsigned nextFrame) {
 }
 
 bool NetplayShouldWait(unsigned frame) {
-    if (g_session && g_mode == 3) return ScriptedFreeze(frame);  // playback: scripted frozen frames (test)
+    if (g_session && g_mode == 3) {  // playback: scripted delays and frozen frames (tests)
+        ScriptedDelay(frame);
+        return ScriptedFreeze(frame);
+    }
     if (!g_session || g_mode != 2 || !g_haveRemoteAdv) return false;
     float diff = (LocalAdvantage(frame) - g_remoteAdv) / 2.f;
     // Ahead of the other side: stretch this frame by 2 ms instead of freezing

@@ -28,6 +28,7 @@ void RollbackDumpEvents();
 bool RollbackWriteCharDump(unsigned frame);  // the last netplay driver events (rollbacks, freezes, saves)  // logs (and resets) the per-part cost of re-simulated frames  // frames re-simulated since the last call (overlay graph)
 bool RollbackInResim();  // inside a re-simulated frame (F12 test)
 unsigned RollbackCurrentFrame();  // F12 test frame being simulated
+void NoteBattleUpdateStart(void* battle);  // fight-start alignment log (first 30 updates)
 bool RollbackActive();
 bool RollbackCharClasses(uint32_t out[2]);  // fighters' vtable RVAs (P1, P2) once found in a netplay fight
 int RollbackFrame(void* battle);  // replaces the battle step while active

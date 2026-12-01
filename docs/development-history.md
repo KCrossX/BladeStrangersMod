@@ -433,6 +433,78 @@ Steam P2P API). Built in steps, each tested by the user:
   likely behind the "different stage" desyncs (a heavier stage only loads
   longer). Next: find what ends state 2, and make it depend on fight frames
   only (or hold rollbacks/advance across the transition).
+- **Traced (2026-11-30)** with hardware watchpoints (`[rollback] watch_round`
+  1-3): the round state is set by commands in the app's task list
+  (`0x098D70` runs the top task); the round call is queued (`0x0DC9C9`) when
+  the battle's phase machine (`0x0C1000`, object at battle `+0x18`, "just
+  changed" flag `+4`) enters it, and the step that drifted was phase 23 (the
+  win pose) -> 27. Phase 23 (`0x0DF7DD..0x0DF959`) ends when a player
+  presses a button (`0x2CA040`, mask `0xFFE`, or an input-manager object
+  `0x9F091C` -> `0x195170` -> `[+0x14]`) or when `0x298E10` says the
+  winner's voice line stopped - the voice table `0x61DB70` (32 x 0x18:
+  sound data, character) and the sound data's playing count `+0x40`, which
+  the audio engine drops in real time.
+- **Fix: the win-pose voice in fight frames** (`[netplay] voice_sync=1`): in
+  netplay a voice "plays" for samples (`+0x24`) / 48 kHz x 60 + 2 frames
+  from the frame it entered the table (measured against real playback:
+  within ~2 frames; the rate at `+0x20` is randomly pitched, so the nominal
+  48 kHz is used). Starts are restored from a short history after rollback
+  loads. Two-copy runs: rounds released on the same frame in both copies.
+- **Disturbance replay test** (`[replay] disturb_every / disturb_max_ms /
+  disturb_seed`, mode 3): seeded random pauses before frames, so real time
+  (audio, loading, the frame clock) drifts against fight frames; with the
+  existing scripted rollbacks and frozen frames. The fight-2 recording
+  replayed under 230-460 pauses released the round on the same frame every
+  time (the other copy's netplay frame - the recording copy was the odd one
+  that run; not reproduced since). A later two-copy run had 0 desyncs in
+  fights 1-2 with identical win-pose skip inputs in both copies; fight 3
+  desynced from frame 0 - not different characters (the recorded "P2
+  class" was the base `LObject`), see below.
+- **Fights 3+ desynced from frame 0: a new fight at the same address.** The
+  mod recognised a new fight by the battle object's address and never
+  forgot it between fights; from fight 2 on the game rebuilt the battle at
+  the same address. That fight then got no reseed at its first update, and
+  the frozen-frame HUD guard kept the previous fight's (freed) character
+  pointers and wrote "trail bytes" into whatever the new fight had there -
+  before frame 0, differently per copy. Now the battle is forgotten as soon
+  as the game leaves it, every fight gets a serial number (`BattleSerial`),
+  and character tracking and the guard use it. A first-30-updates log
+  (`fight start:`) shows both copies' starts update by update.
+- **Result (2026-11-30):** 7 fights in a row, training stage, 150 ms
+  simulated link, random mashing: **0 desyncs**, every round released on the
+  same frame in both copies.
+
+**2026-12-01 — out of memory around fight 9 fixed.**
+- A leak report (`allocprof.cpp`, at every fight end: big Device-heap
+  blocks still alive from two or more fights back, grouped by allocation
+  call chain) showed one group growing 2 blocks (~24 MB) per fight: the two
+  characters' voice banks (17.5 MB each), loaded at fight start. In the live
+  process each old bank was held by per-play voice `RSoundData` objects with
+  one reference left, no playing instances, and no pointer to them anywhere
+  in the game.
+- Bisect: `voice_sync=0` still leaked, so it was the rollback audio.
+- **Cause:** each channel's XAudio2 voice object (`[ch+0x28]`, vtable
+  `0x566390`, outside the restored memory) takes its own reference to the
+  first sound played on it (`[impl+4]`) and keeps it across later plays
+  until the channel is stopped (released in `0x2FDE10`). A rollback stops
+  the sounds started after the target save, destroying their voice objects;
+  if that first sound existed at the save, the restore brought its
+  reference back with nobody left to drop it. Loads only replayed channel
+  releases.
+- **Fix:** every save lists all references the channels and voice objects
+  hold (inside the save's copy, audio lock held); every load compares that
+  with what is held now (inside the load's copy, threads suspended) and
+  gives back each dropped one - instance counters too for a channel's. About
+  half of all replayed releases are now voice objects' (180-560 per fight).
+- **Also:** a copy that reached a fight first gave up on netplay after 10 s
+  (the "other game stopped answering" timeout ran before the other game had
+  joined) and played the fight alone. It now waits; the 10 s give-up starts
+  once the other game has sent something in that fight.
+- **Result:** 11 fights in a row, 0 desyncs, no out of memory; the voice-bank
+  group is gone from the leak report, and both copies end each fight at a
+  steady 335-530 MB of big Device-heap blocks (144 MB of them loaded once at
+  startup). Game2 held some fight textures for a few fights longer (up to
+  ~360 MB) before releasing them - the game's deferred texture release.
 
 ---
 

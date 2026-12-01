@@ -31,6 +31,14 @@ void NoteCharCandidate(uintptr_t obj);
 void AppendCharTrace(unsigned frame);
 void InvalidateCharSprites();  // after a replay: characters decode their current sprite again (defined below)
 void InstallSpriteSkip();      // replays skip the characters' sprite pixel work (defined below)
+void InstallRoundSequenceLog();  // watch_round: logs the round task list (defined below)
+void InstallRoundCheckWatch();   // watch_round=3 (defined below)
+void InstallSkipWatch();          // watch_round=3: win-pose skip inputs (defined below)
+void VoiceTrackSafe(unsigned f);  // win-pose voice in fight frames (defined below)
+void VoiceOnLoad(unsigned f);
+void VoiceSyncReport();
+void InstallVoiceSync();
+extern bool g_voiceSync;
 void InstallOomRelease();      // Device Heap out of memory: release waiting textures (defined below)
 uint32_t CharFingerprint(unsigned frame);
 void InstallRangeHook();  // desync dumps (defined below)
@@ -106,6 +114,8 @@ int g_saveEvery = 2;       // [netplay] save_every (see NetNeedsSave)
 bool g_gcCatchUp = false;    // [rollback] gc_catchup: skipped-draw catch-up of the draw cleanup (off: HUD flicker)
 bool g_gcCatchUpAll = true;  // [rollback] gc_catchup_all: skipped-draw catch-up for all four cleanup lists (0 = textures only)
 bool g_spriteSkip = true;    // [rollback] sprite_skip: replays skip the characters' sprite pixel fill
+bool g_watchRound = false;  // [rollback] watch_round: hardware watch on the round state
+int g_watchRoundMode = 1;   // watch_round=2: watch the round task list instead
 bool g_frozenHud = false;    // [rollback] frozen_hud: frozen frames also run the battle HUD manager (did not cure the flicker)
 // [rollback] diagnostics: the desync-hunt traces (caller stack walks, LEffect
 // and afterimage traces, clock and outside-latch input traces, and the
@@ -988,6 +998,13 @@ void RollbackInstall(const wchar_t* iniPath) {
     g_gcCatchUp = GetPrivateProfileIntW(L"rollback", L"gc_catchup", 0, iniPath) != 0;
     g_gcCatchUpAll = GetPrivateProfileIntW(L"rollback", L"gc_catchup_all", 1, iniPath) != 0;
     g_spriteSkip = GetPrivateProfileIntW(L"rollback", L"sprite_skip", 1, iniPath) != 0;
+    g_watchRound = GetPrivateProfileIntW(L"rollback", L"watch_round", 0, iniPath) != 0;
+    g_watchRoundMode = GetPrivateProfileIntW(L"rollback", L"watch_round", 0, iniPath);
+    if (g_watchRound) InstallRoundSequenceLog();
+    if (g_watchRoundMode == 3) InstallRoundCheckWatch();
+    if (g_watchRoundMode == 3) InstallSkipWatch();
+    g_voiceSync = GetPrivateProfileIntW(L"netplay", L"voice_sync", 1, iniPath) != 0;
+    InstallVoiceSync();
     g_frozenHud = GetPrivateProfileIntW(L"rollback", L"frozen_hud", 0, iniPath) != 0;
     g_frozenUpdate = GetPrivateProfileIntW(L"rollback", L"frozen_update", 4, iniPath);
     Log("rollback: frozen frames run %s", g_frozenUpdate == 0 ? "the render managers only" : g_frozenUpdate == 1 ? "a masked mode update + the render managers" : g_frozenUpdate == 2 ? "a masked mode update + a masked object update (game-style stall)" : g_frozenUpdate == 3 ? "a masked object update only" : "the render managers + v8's HUD tail (stall-mask updaters, 2D managers)");
@@ -1037,8 +1054,10 @@ void RollbackOnFrame() {
             Log("rollback: fight over - %ld drawing-side random-number calls used the private copy", g_redirected);
         if (g_loggedBattle) AudioProbeReport("fight");
         if (g_loggedBattle) LogTailTypes();
+        if (g_loggedBattle) VoiceSyncReport();
         if (g_loggedBattle && g_frozenUpdate == 4) LogCharGuard();
         if (g_loggedBattle) AllocProfHeapReport("at fight end");
+        if (g_loggedBattle) AllocProfLeakReport();
         g_loggedBattle = battle;
         g_redirected = 0;
     }
@@ -1151,6 +1170,7 @@ void NoteRoundState(bool resim) {
 
 void RunFrame(void* app, bool resim) {
     g_inResim = resim;
+    if (g_netActive) VoiceTrackSafe(g_frame);  // voices that entered the table last frame
     g_phase = 1;
     LONGLONG t0 = FrameProfNow();
     g_modeUpdate(app, nullptr);
@@ -1552,6 +1572,7 @@ bool NetRewind(void* app, unsigned target, unsigned upTo, const char* why) {
     NetEv(why[0] == 's' ? 'S' : 'R', upTo, target, from, back);
     g_frame = from;
     g_rewindFrom = from;
+    VoiceOnLoad(from);
     g_battleFinished = false;
     double ms = 1000.0 / double(g_frameProfFreq.QuadPart);
     for (unsigned f = from; f < upTo; ++f) {
@@ -1666,10 +1687,23 @@ void NetModeUpdate(void* app) {
         // fight): don't wait forever - end netplay for this fight, the game
         // goes on locally.
         static unsigned s_stallFrame = ~0u;
-        static DWORD s_stallSince = 0;
+        static DWORD s_stallSince = 0;  // the 10 s give-up counts from here
+        static DWORD s_waitStart = 0;   // this stall's start, for the waiting log
+        static unsigned s_waitLogs = 0;
         if (syncWait || n != s_stallFrame) {
             s_stallFrame = syncWait ? ~0u : n;
-            s_stallSince = GetTickCount();
+            s_stallSince = s_waitStart = GetTickCount();
+            s_waitLogs = 0;
+        } else if (!NetplayPeerJoined()) {
+            // Nothing from the other game in this fight yet: it is still on the
+            // results or character-select screens. Wait for it as long as it
+            // takes; the give-up only counts once it has joined.
+            DWORD now = GetTickCount();
+            s_stallSince = now;
+            if (now - s_waitStart >= 10000u * (s_waitLogs + 1)) {
+                ++s_waitLogs;
+                Log("netplay: waiting for the other game to reach this fight (%u s so far)", (now - s_waitStart) / 1000);
+            }
         } else if (GetTickCount() - s_stallSince > 10000) {
             Log("netplay: no input from the other game for 10 s at frame %u - netplay stops, the fight goes on locally", n);
             s_stallFrame = ~0u;
@@ -1940,8 +1974,9 @@ void InstallRangeHook() {
 constexpr unsigned kCharBytes = 0x2C00;
 constexpr int kCharRing = 64;
 uintptr_t g_charObj[2] = {};
-uintptr_t GuardCharObj(int c) { return g_charObj[c]; }
-void* g_charBattle = nullptr;
+unsigned g_charBattle = 0;  // BattleSerial() of the fight the characters belong to
+// The previous fight's characters are not this fight's (until the capture at frame 20).
+uintptr_t GuardCharObj(int c) { return g_charBattle == BattleSerial() ? g_charObj[c] : 0; }
 
 // ---- replays skip the characters' sprite pixel work ------------------------------------------
 // Profile of replays (GameApp::v8): ~75% of the time was one memset in
@@ -1964,7 +1999,7 @@ unsigned g_pixelFillsSkipped = 0, g_spriteCachesReset = 0;
 
 char __fastcall Hook_AnimUpdate(void* self, void* edx) {
     auto p = reinterpret_cast<uintptr_t>(self);
-    bool skip = g_spriteSkip && g_inResim && g_netActive && g_charObj[0] &&
+    bool skip = g_spriteSkip && g_inResim && g_netActive && g_charObj[0] && g_charBattle == BattleSerial() &&
                 (p == g_charObj[0] + kPlayerOff || p == g_charObj[1] + kPlayerOff);
     if (!skip) return g_animUpdate(self, edx);
     ++g_skipPixels;
@@ -1987,6 +2022,249 @@ __declspec(naked) void Thunk_TexFill() {
 void InstallSpriteSkip() {
     HookGame(kAnimUpdateRva, &Hook_AnimUpdate, &g_animUpdate, "animation player update (replays: no sprite pixels)");
     HookGame(kTexFillRva, reinterpret_cast<void*>(&Thunk_TexFill), &g_texFillOrig, "sprite texture fill");
+}
+
+
+// ---- round sequence (diagnosis, [rollback] watch_round=1) -----------------------------------
+// The round state [settings+0x18874] is set by a command in the app's task
+// list (0x098D70 runs the top task each frame: vt[1] done?, vt[2] step, then
+// pops it; the list is the vector [app+0x9D4, app+0x9D8)). The KO -> next
+// round stretch took 1-4 frames more in one netplay copy than the other: logs
+// every change of the top task (vtable, list size) with the fight frame.
+
+// ---- win-pose voice in fight frames (netplay) --------------------------------------------------
+// The win pose (battle phase 23) waits for the winner's voice line: 0x298E10
+// (ecx = character id) takes the first voice-table entry of that character
+// and returns [sound data+0x40] != 0 - a playing-instance count the audio
+// engine drops when playback really ends. That moment depends on real time:
+// the copies left the win pose 1-4 frames apart, and a re-simulation gave a
+// different frame than the live run. In netplay the answer comes from fight
+// frames: a voice "plays" for its length - samples ([data+0x24]) at the
+// nominal 48 kHz ([data+0x20] holds a randomly pitched rate) - plus 2 frames
+// (measured audio latency), from the frame it entered the voice table.
+// Starts are kept per slot with a short history so a rollback load puts
+// back the start each restored entry had.
+bool g_voiceSync = true;  // [netplay] voice_sync
+using VoicePlayingFn = bool(__fastcall*)(int ch);
+VoicePlayingFn g_voicePlayingOrig = nullptr;
+struct VoiceRec {
+    uintptr_t data;
+    unsigned start;
+};
+constexpr int kVoiceSlots = 32, kVoiceHist = 16;
+VoiceRec g_vCur[kVoiceSlots];
+VoiceRec g_vHist[kVoiceSlots][kVoiceHist];
+unsigned g_vHistPos[kVoiceSlots];
+unsigned g_voiceAnswers = 0, g_voiceDiffer = 0;
+
+uint8_t* VoiceTable() { return static_cast<uint8_t*>(GameRva(0x61DB70)); }
+
+// Entries that changed since the last look are new voices, started now.
+void VoiceTrack(unsigned f) {
+    uint8_t* t = VoiceTable();
+    for (int i = 0; i < kVoiceSlots; ++i) {
+        uintptr_t d = *reinterpret_cast<uintptr_t*>(t + i * 0x18);
+        if (d == g_vCur[i].data) continue;
+        g_vCur[i] = {d, f};
+        if (d) g_vHist[i][g_vHistPos[i]++ % kVoiceHist] = {d, f};
+    }
+}
+
+// After a rollback load to frame `f`: each restored entry gets back the
+// latest start it had at or before f.
+void VoiceOnLoad(unsigned f) {
+    if (!g_voiceSync) return;
+    __try {
+        uint8_t* t = VoiceTable();
+        for (int i = 0; i < kVoiceSlots; ++i) {
+            uintptr_t d = *reinterpret_cast<uintptr_t*>(t + i * 0x18);
+            VoiceRec best = {d, f};
+            bool found = false;
+            for (const VoiceRec& h : g_vHist[i])
+                if (h.data == d && h.start <= f && (!found || h.start > best.start)) {
+                    best = h;
+                    found = true;
+                }
+            g_vCur[i] = best;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool VoicePlayingFrames(int i, unsigned f) {
+    uintptr_t d = g_vCur[i].data;
+    if (!d) return false;
+    uint32_t samples = *reinterpret_cast<uint32_t*>(d + 0x24);
+    unsigned len = (unsigned)(((uint64_t)samples * 60 + 47999) / 48000) + 2;
+    return f - g_vCur[i].start < len;
+}
+
+bool __fastcall Hook_VoicePlaying(int ch) {
+    if (!g_voiceSync || !g_netActive) return g_voicePlayingOrig(ch);
+    __try {
+        VoiceTrack(g_frame);
+        uint8_t* t = VoiceTable();
+        for (int i = 0; i < kVoiceSlots; ++i) {
+            if (!*reinterpret_cast<uintptr_t*>(t + i * 0x18) || *reinterpret_cast<int*>(t + i * 0x18 + 4) != ch) continue;
+            bool r = VoicePlayingFrames(i, g_frame);
+            ++g_voiceAnswers;
+            if (!g_inResim && r != g_voicePlayingOrig(ch)) ++g_voiceDiffer;  // vs the real playback (diagnosis)
+            return r;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return g_voicePlayingOrig(ch);
+    }
+}
+
+void VoiceTrackSafe(unsigned f) {
+    if (!g_voiceSync) return;
+    __try {
+        VoiceTrack(f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void VoiceSyncReport() {
+    if (g_voiceSync && g_voiceAnswers)
+        Log("netplay: win-pose voice timed in fight frames - %u answers, %u differed from the real playback at that moment",
+            g_voiceAnswers, g_voiceDiffer);
+    g_voiceAnswers = g_voiceDiffer = 0;
+    memset(g_vCur, 0, sizeof(g_vCur));
+    memset(g_vHist, 0, sizeof(g_vHist));
+}
+
+void InstallVoiceSync() { HookGame(0x298E10, &Hook_VoicePlaying, &g_voicePlayingOrig, "voice playing? (netplay: fight frames)"); }
+
+// Voice table (0x61DB70, 32 slots of 0x18: +0 RSoundData*, +4 character id).
+// 0x298E10 (char) = "that character's voice still has a playing instance"
+// ([data+0x40] != 0, kept by the audio engine in real time); the win pose
+// (battle phase 23) waits for it. Diagnosis: start / stop frame of each
+// voice and its sound data fields, to find the length.
+struct VoiceSeen {
+    uintptr_t data;
+    unsigned start;
+    bool playing;
+};
+VoiceSeen g_voiceSeen[32];
+unsigned g_voiceLogs = 0;
+void VoiceScan() {
+    if (!BattleCurrent() || g_inResim) return;
+    __try {
+        auto t = static_cast<uint8_t*>(GameRva(0x61DB70));
+        for (int i = 0; i < 32; ++i) {
+            uintptr_t d = *reinterpret_cast<uintptr_t*>(t + i * 0x18);
+            int ch = *reinterpret_cast<int*>(t + i * 0x18 + 4);
+            VoiceSeen& s = g_voiceSeen[i];
+            bool playing = d && *reinterpret_cast<int*>(d + 0x40) != 0;
+            if (d != s.data) {
+                if (d && g_voiceLogs < 300) {
+                    ++g_voiceLogs;
+                    const uint32_t* f = reinterpret_cast<const uint32_t*>(d);
+                    Log("voice: slot %d char %d sound %08X (vt %06X) at frame %u, playing %d | +10..+4C: %08X %08X %08X %08X "
+                        "%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+                        i, ch, (unsigned)d, VtableRva(d), g_frame, playing, f[4], f[5], f[6], f[7], f[8], f[9], f[10],
+                        f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19]);
+                }
+                s = {d, g_frame, playing};
+                continue;
+            }
+            if (d && playing != s.playing && g_voiceLogs < 300) {
+                ++g_voiceLogs;
+                Log("voice: slot %d char %d sound %08X %s at frame %u (%u frames after it entered the table)", i, ch,
+                    (unsigned)d, playing ? "started playing" : "stopped playing", g_frame, g_frame - s.start);
+            }
+            s.playing = playing;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+using SeqFn = void(__fastcall*)(void* app, void* edx);
+SeqFn g_seqOrig = nullptr;
+uint32_t g_seqLastVt = 0;
+unsigned g_seqLastN = 0, g_seqLogs = 0;
+void __fastcall Hook_Seq(void* app, void* edx) {
+    VoiceScan();
+    __try {
+        auto a = static_cast<uint8_t*>(app);
+        auto b = *reinterpret_cast<uintptr_t**>(a + 0x9D4), e = *reinterpret_cast<uintptr_t**>(a + 0x9D8);
+        unsigned n = (unsigned)(e - b);
+        uint32_t vt = (n && a[0x7B8]) ? VtableRva(e[-1]) : 0;
+        if ((vt != g_seqLastVt || n != g_seqLastN) && g_seqLogs < 600 && BattleCurrent()) {
+            ++g_seqLogs;
+            Log("netplay: round sequence at frame %u%s: top task vtable %06X, %u tasks", g_frame,
+                g_inResim ? " (re-simulated)" : "", vt, n);
+        }
+        g_seqLastVt = vt;
+        g_seqLastN = n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    g_seqOrig(app, edx);
+}
+void InstallRoundSequenceLog() { HookGame(0x098D70, &Hook_Seq, &g_seqOrig, "round sequence runner (diagnosis)"); }
+
+
+// watch_round=3: the round call is queued (0x0DC9C9) once 0x0C1030 ("byte
+// [obj+4] > 0") is true for the object the battle mode passes at 0x0DC9AF.
+// That turned true a frame apart in the two copies: watch who writes the byte.
+using CheckFn = bool(__fastcall*)(void* self);
+CheckFn g_checkOrig = nullptr;
+uintptr_t g_checkObj = 0;
+bool g_checkLast = false;
+void SetWatchByte(uintptr_t addr);
+bool __fastcall Hook_RoundCheck(void* self) {
+    bool r = g_checkOrig(self);
+    static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + 0x0DC9B4) {
+        auto o = reinterpret_cast<uintptr_t>(self);
+        if (o != g_checkObj) {
+            g_checkObj = o;
+            Log("netplay: round-call check object %08X (vtable %06X), frame %u", (unsigned)o, VtableRva(o), g_frame);
+            SetWatchByte(o + 0x5C);  // battle+0x74: phase 23 (win pose) moves on to 27 when it is 2
+        }
+        if (r != g_checkLast && BattleCurrent())
+            Log("netplay: round-call check turned %s at frame %u%s", r ? "true" : "false", g_frame,
+                g_inResim ? " (re-simulated)" : "");
+        g_checkLast = r;
+    }
+    return r;
+}
+void InstallRoundCheckWatch() { HookGame(0x0C1030, &Hook_RoundCheck, &g_checkOrig, "round-call check (diagnosis)"); }
+
+
+// watch_round=3: the win pose (phase 23) also ends when a player presses a
+// button: per player, 0x2CA040(slot, 0xFFE) - "pressed" bits [RInput+0x14] -
+// called from 0x0DF8D4, and 0x2CA210 ([obj+0x14] of an object from the input
+// manager at 0x9F091C) called from 0x0DF919. Logs every non-zero answer with
+// the fight frame, so the two netplay copies can be compared.
+using PressedFn = bool(__fastcall*)(int slot, unsigned mask);
+using Bits14Fn = uint32_t(__fastcall*)(void* self);
+PressedFn g_pressedOrig = nullptr;
+Bits14Fn g_bits14Orig = nullptr;
+unsigned g_skipLogs = 0;
+bool __fastcall Hook_Pressed(int slot, unsigned mask) {
+    bool r = g_pressedOrig(slot, mask);
+    static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + 0x0DF8D9 && g_skipLogs < 300) {
+        ++g_skipLogs;
+        Log("netplay: win pose - pressed check slot %d mask %X -> %d at frame %u%s", slot, mask, (int)r, g_frame,
+            g_inResim ? " (re-simulated)" : "");
+    }
+    return r;
+}
+uint32_t __fastcall Hook_Bits14(void* self) {
+    uint32_t r = g_bits14Orig(self);
+    static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + 0x0DF91E && g_skipLogs < 300) {
+        ++g_skipLogs;
+        Log("netplay: win pose - input manager object %08X (vtable %06X) bits %08X at frame %u%s", (unsigned)(uintptr_t)self,
+            VtableRva(reinterpret_cast<uintptr_t>(self)), r, g_frame, g_inResim ? " (re-simulated)" : "");
+    }
+    return r;
+}
+void InstallSkipWatch() {
+    HookGame(0x2CA040, &Hook_Pressed, &g_pressedOrig, "pressed check (diagnosis)");
+    HookGame(0x2CA210, &Hook_Bits14, &g_bits14Orig, "input bits +0x14 (diagnosis)");
 }
 
 void InvalidateCharSprites() {
@@ -2022,20 +2300,42 @@ uint32_t NormalizePtr(uint32_t v) {
 // the writing code and its callers (first 20 writes).
 volatile LONG g_watchHits = 0;
 uintptr_t g_watchAddr = 0;
+int g_watchKind = 0;      // 0 = character field +0x24B4, 1 = round state [settings+0x18874]
+uint32_t g_watchLast = 0xFFFFFFFF;
 
 LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = ep->ContextRecord;
     if (!(c->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
     c->Dr6 = 0;
-    if (*reinterpret_cast<uint32_t*>(g_watchAddr) == 0) return EXCEPTION_CONTINUE_EXECUTION;  // resets: not interesting
-    if (InterlockedIncrement(&g_watchHits) <= 30) {
+    uint32_t now = *reinterpret_cast<uint32_t*>(g_watchAddr);
+    if (g_watchKind == 3) {  // the round-call check byte: changes made by game code
+        static uintptr_t gb3 = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        now = *reinterpret_cast<uint32_t*>(g_watchAddr);
+        if (now == g_watchLast) return EXCEPTION_CONTINUE_EXECUTION;
+        g_watchLast = now;
+        if (c->Eip < gb3 || c->Eip >= gb3 + 0x45A000) return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (g_watchKind == 0 && now == 0) return EXCEPTION_CONTINUE_EXECUTION;  // resets: not interesting
+    if (g_watchKind == 2) {  // task list end pointer: pushes only
+        static uintptr_t gb = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        bool push = now > g_watchLast;
+        g_watchLast = now;
+        if (!push || c->Eip < gb || c->Eip >= gb + 0x45A000) return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (g_watchKind == 1) {  // round state: only changes
+        if (now == g_watchLast) return EXCEPTION_CONTINUE_EXECUTION;
+        g_watchLast = now;
+        static uintptr_t gbase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        if (c->Eip < gbase || c->Eip >= gbase + 0x45A000) return EXCEPTION_CONTINUE_EXECUTION;  // a snapshot restore
+    }
+    if (InterlockedIncrement(&g_watchHits) <= (g_watchKind ? 200 : 30)) {
         static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         char chain[200] = "";
         int n = 0;
         uintptr_t* sp = reinterpret_cast<uintptr_t*>(c->Esp);
         __try {
-            for (int i = 0; i < 400 && n < 6; ++i) {
+            for (int i = 0; i < 400 && n < (g_watchKind ? 16 : 6); ++i) {
                 uintptr_t v = sp[i];
                 if (v > base + 0x1000 && v < base + 0x44E000) {
                     wsprintfA(chain + lstrlenA(chain), " < %06X", (unsigned)(v - base));
@@ -2044,8 +2344,10 @@ LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* ep) {
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
-        Log("netplay: watch - char field +0x24B4 written by %06X (now %08X), frame %u%s", (unsigned)(c->Eip - base),
-            *reinterpret_cast<uint32_t*>(g_watchAddr), g_frame, chain);
+        Log("netplay: watch - %s written by %06X (now %d), frame %u%s%s",
+            g_watchKind == 3 ? "battle+0x74 (ends phase 23 at 2)" : g_watchKind == 2 ? "round task list (push)" : g_watchKind ? "round state [settings+0x18874]" : "char field +0x24B4",
+            (unsigned)(c->Eip - base), (int)now,
+            g_frame, g_inResim ? " (re-simulated)" : "", chain);
     }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -2062,7 +2364,26 @@ void SetCharWatch(uintptr_t addr) {
     c.Dr0 = addr;
     c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1 | (1 << 16) | (3 << 18);  // L0, write, 4 bytes
     BOOL ok = SetThreadContext(th, &c);
-    Log("netplay: hardware watch on %08X (char +0x24B4) %s", (unsigned)addr, ok ? "set" : "FAILED");
+    Log("netplay: hardware watch on %08X (%s) %s", (unsigned)addr,
+        g_watchKind == 2 ? "round task list end" : g_watchKind ? "round state" : "char +0x24B4",
+        ok ? "set" : "FAILED");
+}
+
+void SetWatchByte(uintptr_t addr) {  // DR0, 1-byte writes, this thread
+    static PVOID s_handler = nullptr;
+    if (!s_handler) s_handler = AddVectoredExceptionHandler(1, WatchHandler);
+    g_watchAddr = addr;
+    g_watchHits = 0;
+    g_watchKind = 3;
+    g_watchLast = *reinterpret_cast<uint32_t*>(addr);
+    CONTEXT c = {};
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    HANDLE th = GetCurrentThread();
+    if (!GetThreadContext(th, &c)) return;
+    c.Dr0 = addr;
+    c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1 | (1 << 16) | (3 << 18);  // L0, write, 4 bytes
+    BOOL ok = SetThreadContext(th, &c);
+    Log("netplay: hardware watch on %08X (battle+0x74) %s", (unsigned)addr, ok ? "set" : "FAILED");
 }
 
 // True if obj's class (MSVC RTTI: vtable[-1] -> complete object locator,
@@ -2093,6 +2414,11 @@ uintptr_t g_charCand[2] = {};
 // Netplay: an object made a display draw (0x22F30C) - if it is a character,
 // remember it (the trace needs both characters).
 void NoteCharCandidate(uintptr_t obj) {
+    if (g_charBattle != BattleSerial()) {  // a new fight: forget the previous fight's characters
+        g_charBattle = BattleSerial();
+        g_charObj[0] = g_charObj[1] = 0;
+        g_charCand[0] = g_charCand[1] = 0;
+    }
     if (g_charObj[0] || !obj || !IsCharacterObject(obj)) return;
     if (g_charCand[0] == obj || g_charCand[1] == obj) return;
     if (!g_charCand[0]) {
@@ -2104,7 +2430,7 @@ void NoteCharCandidate(uintptr_t obj) {
 
 void CaptureCharObjects(unsigned callsSeen) {
     (void)callsSeen;
-    void* battle = BattleCurrent();
+    unsigned battle = BattleSerial();
     if (battle != g_charBattle) {
         g_charBattle = battle;
         g_charObj[0] = g_charObj[1] = 0;
@@ -2122,6 +2448,24 @@ void CaptureCharObjects(unsigned callsSeen) {
     g_charObj[1] = found[1];
     // SetCharWatch(found[0] + 0x24B4): hardware watchpoint used in the desync hunt - off (an
     // exception on every write of that field, replays included)
+    if (g_watchRound) {  // [rollback] watch_round=1: who ends the KO / intro stretch
+        __try {
+            auto app = *static_cast<uint8_t**>(GameRva(0x5F0860));
+            auto set = app ? *reinterpret_cast<uint8_t**>(app + 0x9E4) : nullptr;
+            if (g_watchRoundMode == 3) {
+                // armed by the round-call check hook
+            } else if (set && g_watchRoundMode == 2) {  // who adds tasks to the round task list
+                g_watchKind = 2;
+                g_watchLast = *reinterpret_cast<uint32_t*>(app + 0x9D8);
+                SetCharWatch(reinterpret_cast<uintptr_t>(app + 0x9D8));
+            } else if (set) {
+                g_watchKind = 1;
+                g_watchLast = *reinterpret_cast<uint32_t*>(set + 0x18874);
+                SetCharWatch(reinterpret_cast<uintptr_t>(set + 0x18874));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
     Log("netplay: character objects %08X (vtable %06X) and %08X (vtable %06X) - fingerprinted every frame",
         (unsigned)found[0], VtableRva(found[0]), (unsigned)found[1], VtableRva(found[1]));
 }
@@ -2383,5 +2727,36 @@ bool RollbackCharClasses(uint32_t out[2]) {
     out[0] = VtableRva(g_charObj[0]);
     out[1] = VtableRva(g_charObj[1]);
     return true;
+}
+}  // namespace mod
+
+namespace mod {
+// Fight-start alignment (diagnosis): the first 30 battle updates of each fight,
+// logged before each update - netplay frame (or none yet), the battle's phase
+// machine (object at battle+0x18: "just changed" +4, current +8, requested
+// +0x0C; frames to wait +0x2C), the round state and the two characters'
+// classes. One copy's frame 0 began a battle update earlier than the other's.
+void NoteBattleUpdateStart(void* battle) {
+    static unsigned s_serial = 0, s_n = 0;
+    if (BattleSerial() != s_serial) {
+        s_serial = BattleSerial();
+        s_n = 0;
+    }
+    if (++s_n > 30 || !NetplayEnabled()) return;
+    __try {
+        auto b = static_cast<uint8_t*>(battle);
+        auto app = *static_cast<uint8_t**>(GameRva(0x5F0860));
+        auto set = app ? *reinterpret_cast<uint8_t**>(app + 0x9E4) : nullptr;
+        int round = set ? *reinterpret_cast<int*>(set + 0x18874) : -1;
+        char frame[24];
+        if (g_netActive) wsprintfA(frame, "netplay frame %u", g_frame);
+        else lstrcpyA(frame, "before netplay");
+        Log("fight start: battle update %u (%s%s) - phase %d -> %d (changed %d, wait %d), round state %d, characters "
+            "%06X / %06X",
+            s_n, frame, g_inResim ? ", re-simulated" : "", *reinterpret_cast<int*>(b + 0x20),
+            *reinterpret_cast<int*>(b + 0x24), (int)*reinterpret_cast<int8_t*>(b + 0x1C), *reinterpret_cast<int*>(b + 0x2C),
+            round, g_charObj[0] ? VtableRva(g_charObj[0]) : 0, g_charObj[1] ? VtableRva(g_charObj[1]) : 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 }  // namespace mod

@@ -15,6 +15,7 @@ void BattleToggleDouble();
 
 // The running LGameMode_battle object, or nullptr when not in a battle.
 void* BattleCurrent();
+unsigned BattleSerial();  // increments at every new fight (addresses can repeat)
 // One battle step without any hook logic (rollback resimulation).
 int BattleRawStep(void* self);
 // Runs the input latch once more for every RInput updated this frame.

@@ -55,6 +55,7 @@ bool g_paused = false;
 int g_stepRequests = 0;
 bool g_double = false;
 void* g_battle = nullptr;
+unsigned g_battleSerial = 0;  // fights started (a new fight may reuse the old address)
 
 bool InBattle() {
     void* current = *static_cast<void**>(GameRva(rva::kCurrentModeGlobal));
@@ -131,7 +132,11 @@ int StepOnce(void* self, void* edx) {
 }
 
 int __fastcall Hook_BattleUpdate(void* self, void* edx) {
-    if (self != g_battle) NetplayOnNewBattle();  // first update of a new fight: fixed netplay seed
+    if (self != g_battle) {  // first update of a new fight: fixed netplay seed
+        ++g_battleSerial;
+        NetplayOnNewBattle();
+    }
+    NoteBattleUpdateStart(self);
     g_battle = self;
     if (RollbackActive()) return RollbackFrame(self);
     if (g_wantStack) {
@@ -206,7 +211,17 @@ void BattleLatchInputs(void* const* extra, int numExtra) {
     --g_inLatch;
 }
 
-void* BattleCurrent() { return InBattle() ? g_battle : nullptr; }
+// Once the game has left the fight (the current mode is no longer it) the
+// battle is forgotten: the next fight can reuse the same address, and before
+// this it was not recognised as new (no reseed at its first update, the
+// previous fight's character pointers kept - the frozen-frame guard then
+// wrote into freed memory: desyncs from frame 0 in fights 3-5).
+void* BattleCurrent() {
+    if (InBattle()) return g_battle;
+    g_battle = nullptr;
+    return nullptr;
+}
+unsigned BattleSerial() { return g_battleSerial; }
 bool BattleInStep() { return g_inStep; }
 bool BattleInLatch() { return g_inLatch > 0; }
 unsigned BattleFrameCount() { return g_battleFrames; }

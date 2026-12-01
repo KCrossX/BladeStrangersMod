@@ -359,6 +359,49 @@ bool DoubleFree(void* heap, void* p) {
 int HeapId(void* heap) { return *reinterpret_cast<int*>(static_cast<BYTE*>(heap) + 0x30); }
 constexpr int kBgmHeapId = 2;  // music tracks: logged in and out of netplay
 
+
+// Leak hunt (2026-11-30): the Device Heap grew ~24 MB per fight in both
+// netplay copies until a texture no longer fit (fight 9). Every block of
+// 1 MB or more in it is tracked from startup - in and out of fights - with
+// its call chain and the fight it was made in; at a fight end the blocks
+// still allocated (checked in the heap: dlmalloc "in use" bit and size) are
+// listed by call chain, those from earlier fights apart.
+struct DevBlock {
+    void* p;
+    uint32_t size;
+    unsigned serial;  // BattleSerial() when allocated (0 = before any fight)
+    char chain[112];
+};
+constexpr int kDevBlocks = 2048;
+DevBlock g_dev[kDevBlocks];
+int g_numDev = 0;
+CRITICAL_SECTION g_devLock;
+bool g_devLockReady = false;
+void DevNoteAlloc(void* heap, size_t size, void* r) {
+    if (!r || size < 0x100000 || HeapId(heap) != 1 || !g_devLockReady) return;
+    char chain[112];
+    ChainText(chain, sizeof(chain));
+    EnterCriticalSection(&g_devLock);
+    if (g_numDev < kDevBlocks) {
+        DevBlock& b = g_dev[g_numDev++];
+        b.p = r;
+        b.size = (uint32_t)size;
+        b.serial = BattleSerial();
+        lstrcpynA(b.chain, chain, sizeof(b.chain));
+    }
+    LeaveCriticalSection(&g_devLock);
+}
+void DevNoteFree(void* heap, void* p) {
+    if (!p || HeapId(heap) != 1 || !g_devLockReady) return;
+    EnterCriticalSection(&g_devLock);
+    for (int i = 0; i < g_numDev; ++i)
+        if (g_dev[i].p == p) {
+            g_dev[i] = g_dev[--g_numDev];
+            break;
+        }
+    LeaveCriticalSection(&g_devLock);
+}
+
 void NoteBigAlloc(void* heap, size_t size, void* r) {
     if (size < 0x100000 || (!NetplaySessionActive() && HeapId(heap) != kBgmHeapId)) return;
     if (HeapId(heap) == kBgmHeapId && size >= 0x800000) g_lastBgmKb = (unsigned)(size >> 10);
@@ -439,6 +482,7 @@ void* __fastcall Hook_HeapAlloc(void* heap, int edx, size_t size, size_t align) 
     t_allocHeap = nullptr;
     if (!r && size) NoteOutOfMemory(heap, size);
     NoteBigAlloc(heap, size, r);
+    DevNoteAlloc(heap, size, r);
     NoteHighWater(heap, r, size);
     if (heap == g_mainHeap) RecordAlloc(r, size, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     return r;
@@ -452,6 +496,7 @@ void __fastcall Hook_HeapFree(void* heap, int edx, void* p) {
     if (DoubleFree(heap, p)) return;
     if (p) NoteForeign(heap, "free", 0, _ReturnAddress());
     NoteBigFree(heap, p);
+    DevNoteFree(heap, p);
     if (heap == g_mainHeap) RecordFree(p, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     g_heapFree(heap, edx, p);
 }
@@ -510,7 +555,70 @@ void Report();
 void AllocProfNoteRetry() { NoteAllocRetryImpl(); }
 unsigned AllocProfLastBgmKb() { return g_lastBgmKb; }
 
+// Fight end: the big Device Heap blocks still allocated, grouped by call
+// chain; blocks made in an earlier fight (or before the first) come first.
+void AllocProfLeakReport() {
+    if (!g_devLockReady) return;
+    struct Group {
+        const char* chain;
+        unsigned n, older;
+        unsigned long long bytes, olderBytes;
+        unsigned minSerial, maxSerial;
+    };
+    static Group groups[64];
+    int ng = 0;
+    unsigned now = BattleSerial(), stale = 0;
+    unsigned long long total = 0, olderTotal = 0;
+    EnterCriticalSection(&g_devLock);
+    for (int i = 0; i < g_numDev;) {
+        DevBlock& b = g_dev[i];
+        uint32_t head = 0;
+        __try {
+            head = static_cast<uint32_t*>(b.p)[-1];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (!(head & 2) || (head & ~7u) < b.size) {  // freed behind our back (a rollback restore)
+            g_dev[i] = g_dev[--g_numDev];
+            ++stale;
+            continue;
+        }
+        // A fight loads its textures before its first battle update (the serial
+        // still counts the previous fight): "older" = two or more fights back.
+        bool older = b.serial + 1 < now;
+        Group* g = nullptr;
+        for (int k = 0; k < ng && !g; ++k)
+            if (!lstrcmpA(groups[k].chain, b.chain)) g = &groups[k];
+        if (!g && ng < 64) {
+            g = &groups[ng++];
+            *g = {b.chain, 0, 0, 0, 0, b.serial, b.serial};
+        }
+        if (g) {
+            ++g->n;
+            g->bytes += b.size;
+            if (older) ++g->older, g->olderBytes += b.size;
+            if (b.serial < g->minSerial) g->minSerial = b.serial;
+            if (b.serial > g->maxSerial) g->maxSerial = b.serial;
+        }
+        total += b.size;
+        if (older) olderTotal += b.size;
+        ++i;
+    }
+    Log("leak check (fight %u ends): %d big Device Heap blocks live, %u MB; %u MB of them from two or more fights back (%u tracked "
+        "blocks were gone)",
+        now, g_numDev, (unsigned)(total >> 20), (unsigned)(olderTotal >> 20), stale);
+    for (int pass = 0; pass < 2; ++pass)
+        for (int k = 0; k < ng; ++k) {
+            const Group& g = groups[k];
+            if ((pass == 0) != (g.older > 0)) continue;
+            Log("  %3u blocks %5u MB (%u from earlier fights, %u MB), fights %u..%u | %s", g.n, (unsigned)(g.bytes >> 20),
+                g.older, (unsigned)(g.olderBytes >> 20), g.minSerial, g.maxSerial, g.chain);
+        }
+    LeaveCriticalSection(&g_devLock);
+}
+
 void AllocProfInstall() {
+    InitializeCriticalSection(&g_devLock);
+    g_devLockReady = true;
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     InitializeCriticalSection(&g_lock);
     g_table = static_cast<Block*>(VirtualAlloc(nullptr, kTableSize * sizeof(Block), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));

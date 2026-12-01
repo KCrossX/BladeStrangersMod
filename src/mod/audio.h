@@ -30,6 +30,13 @@ void AudioKeepCapture();
 int AudioKeepRestore();
 // Called by every save (sounds started from now on belong after it).
 void AudioOnSave();
+// Inside a save's copy (audio lock held): which channels and voice objects
+// hold which sound data, for AudioOnSave.
+void AudioHoldersAtCopy();
+// Inside a load's copy, before the restore (other threads suspended): the
+// references held at the target save and dropped since, given back by
+// AudioAfterLoad.
+void AudioHoldersAtLoad();
 // Before loading the save `back` saves ago (0 = latest): stops the sounds that
 // started after that save; earlier ones (music, long sounds) keep playing.
 // Returns how many were stopped.

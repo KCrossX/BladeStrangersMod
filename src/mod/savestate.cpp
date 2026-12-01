@@ -709,11 +709,13 @@ void CopyAll(bool toSnapshot) {
     bool suspend = !(toSnapshot && g_useSnap2 && !g_snap2NeedBaseline && !g_suspendOnSave);
     if (suspend) SuspendOthers();
     else g_numSuspended = 0;
+    if (!toSnapshot && g_audioLive) AudioHoldersAtLoad();
     lap[2] = CpLap(cpt);
     if (g_useSnap2) {
         unsigned threads = (unsigned)g_numSuspended;
         bool baseline = g_snap2NeedBaseline;  // CopySnap2 clears it
         CopySnap2(toSnapshot);
+        if (toSnapshot && g_audioLive) AudioHoldersAtCopy();
         lap[3] = CpLap(cpt);
         ResumeOthers();
         while (nlocks) LeaveCriticalSection(locks[--nlocks]);
@@ -746,6 +748,7 @@ void CopyAll(bool toSnapshot) {
             memcpy(b.src, b.copy, b.size);
         }
     }
+    if (toSnapshot && g_audioLive) AudioHoldersAtCopy();
     ResumeOthers();
     while (nlocks) LeaveCriticalSection(locks[--nlocks]);
 }

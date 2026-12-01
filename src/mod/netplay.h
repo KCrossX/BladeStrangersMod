@@ -31,6 +31,8 @@ void NetplayNoteChecksum(unsigned frame, uint32_t value, uint32_t charHash);
 bool NetplayBeginFight();
 void NetplayEndFight(const char* why);
 bool NetplaySessionActive();  // between Begin and End
+// The other game has sent a packet in this fight (it reached the fight too).
+bool NetplayPeerJoined();
 
 // Once per live frame, before anything else: receive packets. Returns the
 // earliest already-simulated frame (< nextFrame) whose remote input was
