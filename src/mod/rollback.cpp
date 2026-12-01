@@ -30,9 +30,13 @@ void CaptureCharObjects(unsigned callsSeen);  // character fingerprint (defined 
 void NoteCharCandidate(uintptr_t obj);
 void AppendCharTrace(unsigned frame);
 void InvalidateCharSprites();  // after a replay: characters decode their current sprite again (defined below)
+void ResetSkippedFills();  // start of a replay (defined below)
+void RedoSkippedFills();   // end of a replay
+void FlushPendingFills();  // end of v8, before the draw
 void InstallSpriteSkip();      // replays skip the characters' sprite pixel work (defined below)
 void InstallRoundSequenceLog();  // watch_round: logs the round task list (defined below)
 void InstallRoundCheckWatch();   // watch_round=3 (defined below)
+void LogBattlePhase(void* battle);  // watch_round=3: battle phase changes (defined below)
 void InstallSkipWatch();          // watch_round=3: win-pose skip inputs (defined below)
 void VoiceTrackSafe(unsigned f);  // win-pose voice in fight frames (defined below)
 void VoiceOnLoad(unsigned f);
@@ -361,7 +365,15 @@ unsigned g_rsN = 0, g_rsLoads = 0;
 void FrozenLateUpdate(void* app, float arg);  // defined below
 void ReseedShadows(unsigned frame);
 
+void __fastcall Hook_AppLateBody(void* self, void* edx, float arg);
+// v8 runs right before the frame is drawn: sprite fills a replay skipped and
+// no live decode replaced are redone here (FlushPendingFills).
 void __fastcall Hook_AppLate(void* self, void* edx, float arg) {
+    Hook_AppLateBody(self, edx, arg);
+    FlushPendingFills();
+}
+
+void __fastcall Hook_AppLateBody(void* self, void* edx, float arg) {
     if (g_netStalled && (g_frozenUpdate == 2 || g_frozenUpdate == 3)) {  // frozen frame: the whole object update under the stall mask
         *static_cast<uint32_t*>(GameRva(kUpdateMaskGlobal)) = 0xFF000002;
         g_inFrozenLate = true;
@@ -757,6 +769,7 @@ int Step(void* battle) {
     g_numClocks = 0;
     LONGLONG st0 = FrameProfNow();
     int r = BattleRawStep(battle);
+    if (g_watchRoundMode == 3 && g_netActive) LogBattlePhase(battle);
     if (resim) g_rsStep += 1000.0 * double(FrameProfNow() - st0) / double(g_frameProfFreq.QuadPart);
     if (r == 1) g_battleFinished = true;
     // Netplay: a re-simulated step that finishes the fight must not tear the
@@ -768,15 +781,15 @@ int Step(void* battle) {
     // the generator states) - equal on both machines while they agree.
     if (g_netActive) {
         if (g_frame >= 20) CaptureCharObjects(g_rngCalls);
-        CharFingerprint(g_frame);  // fills the snapshot ring (the hash itself isn't comparable: heap layouts differ)
+        if (DiagOn()) CharFingerprint(g_frame);  // fills the snapshot ring (the hash itself isn't comparable: heap layouts differ)
         NetplayNoteChecksum(g_frame, g_rngHash ^ (g_rngCalls * 0x9E3779B1u), 0);
         // Offline diffing: a snapshot every 60 frames (live run only; re-runs overwrite the ring slot
         // but the file of a frame is written when it is first run live - good enough with confirmed input).
-        if (!resim && g_frame % 60 == 20) RollbackWriteCharDump(g_frame);  // no-op until the characters are known
+        if (DiagOn() && !resim && g_frame % 60 == 20) RollbackWriteCharDump(g_frame);  // no-op until the characters are known
         // (AppendCharTrace: per-frame character trace file - desync hunting only, off)
     }
     // Desync hunting: the first frames' random draws, to line up the two games' logs.
-    if (g_netActive && !resim && g_frame < 30) {
+    if (g_netActive && DiagOn() && !resim && g_frame < 30) {
         char line[400] = "";
         unsigned m = g_rngCalls < 6 ? g_rngCalls : 6;
         for (unsigned i = 0; i < m && i < (unsigned)kMaxCalls; ++i)
@@ -987,7 +1000,7 @@ void RollbackInstall(const wchar_t* iniPath) {
     CrashLogSetExtra(&DumpNetEvents);
     InstallSpriteSkip();
     InstallOomRelease();
-    HudProbeInstall();
+    if (DiagOn()) HudProbeInstall();
     g_createThread = reinterpret_cast<CreateThreadFn>(
         HookIat(GetModuleHandleW(nullptr), "KERNEL32.dll", "CreateThread", reinterpret_cast<void*>(&Hook_CreateThread)));
     Log("rollback: CreateThread hook %s", g_createThread ? "ok" : "missing (the game does not import it)");
@@ -1056,8 +1069,8 @@ void RollbackOnFrame() {
         if (g_loggedBattle) LogTailTypes();
         if (g_loggedBattle) VoiceSyncReport();
         if (g_loggedBattle && g_frozenUpdate == 4) LogCharGuard();
-        if (g_loggedBattle) AllocProfHeapReport("at fight end");
-        if (g_loggedBattle) AllocProfLeakReport();
+        if (g_loggedBattle && DiagOn()) AllocProfHeapReport("at fight end");
+        if (g_loggedBattle && DiagOn()) AllocProfLeakReport();
         g_loggedBattle = battle;
         g_redirected = 0;
     }
@@ -1573,6 +1586,7 @@ bool NetRewind(void* app, unsigned target, unsigned upTo, const char* why) {
     g_frame = from;
     g_rewindFrom = from;
     VoiceOnLoad(from);
+    ResetSkippedFills();  // (an aborted replay may have left some)
     g_battleFinished = false;
     double ms = 1000.0 / double(g_frameProfFreq.QuadPart);
     for (unsigned f = from; f < upTo; ++f) {
@@ -1599,7 +1613,10 @@ bool NetRewind(void* app, unsigned target, unsigned upTo, const char* why) {
         }
     }
     GcSkippedDraws(upTo - from);  // the replayed frames had their draws when they first ran
-    if (g_spriteSkip) InvalidateCharSprites();  // sprites were not decoded during the replay
+    if (g_spriteSkip) {
+        RedoSkippedFills();      // the pixels the replay skipped, latest per sprite buffer
+        InvalidateCharSprites();  // sprites were not decoded during the replay
+    }
     return true;
 }
 
@@ -1810,7 +1827,7 @@ DWORD WINAPI NetWatchdog(void*) {
 
 void __fastcall Hook_ModeUpdate(void* self, void* edx) {
     static unsigned s_hudReport = 0;
-    if (g_netActive && ++s_hudReport % 600 == 0) HudProbeReport();
+    if (g_netActive && DiagOn() && ++s_hudReport % 600 == 0) HudProbeReport();
     InterlockedIncrement(&g_modeUpdates);
     static bool s_watch = false;
     if (!s_watch && NetplayEnabled()) {
@@ -1997,27 +2014,130 @@ void* g_texFillOrig = nullptr;
 volatile LONG g_skipPixels = 0;
 unsigned g_pixelFillsSkipped = 0, g_spriteCachesReset = 0;
 
+// A skipped fill's inputs, kept so it can be redone. The game uploads a
+// sprite page while drawing, from its CPU buffer (draw callback -> 0x2B3604
+// ... 0x2AA3DB); replays draw nothing. With the fill skipped, the slot marked
+// as holding the replay's last frame kept its old pixels; when the animation
+// player did not run before the next draw (hit-stop, super freeze) the game
+// drew that slot: cut-off bodies, white boxes. The fill's inputs: ecx = a
+// descriptor on the caller's stack ([+0] destination buffer, [+4] flags,
+// [+0xA]/[+0xE] size), edx = a holder ([+0] pointer into the character's
+// loaded sprite data, [+8]/[+0xA] width / height; cleared by the caller
+// afterwards), stack = 256-colour palette. What they point to (the texture's
+// buffer, the sprite data) stays alive.
+//
+// Only each character's latest skipped fill matters (its current pose), and
+// only if no live update decodes a pose before the next draw - usually one
+// does (the replay empties the sprite cache). So the latest one per character
+// waits as "pending" after the replay; a live fill for that character drops
+// it, and whatever is still pending when the object update (v8) ends is
+// redone then, just before the draw. Redoing every skipped fill right after
+// the replay cost ~7-10 ms per rollback (each fill writes the whole page).
+struct SkippedFill {
+    bool valid;
+    uint8_t desc[0x14];
+    uint8_t holder[0x10];
+    uint32_t pal[256];
+};
+SkippedFill g_lastSkipped[2];  // latest skipped fill per character in the current replay
+SkippedFill g_pendingFill[2];  // after the replay, until a live fill or the end of v8
+int g_skipOwner = -1;          // character whose update is running with the fill skipped
+volatile LONG g_liveFills = 0; // fills that really ran (any caller)
+unsigned g_fillsRedone = 0, g_fillsLost = 0, g_pendingDropped = 0;
+
 char __fastcall Hook_AnimUpdate(void* self, void* edx) {
     auto p = reinterpret_cast<uintptr_t>(self);
-    bool skip = g_spriteSkip && g_inResim && g_netActive && g_charObj[0] && g_charBattle == BattleSerial() &&
-                (p == g_charObj[0] + kPlayerOff || p == g_charObj[1] + kPlayerOff);
-    if (!skip) return g_animUpdate(self, edx);
+    int who = !g_charObj[0] || g_charBattle != BattleSerial() ? -1
+              : p == g_charObj[0] + kPlayerOff                ? 0
+              : p == g_charObj[1] + kPlayerOff                ? 1
+                                                              : -1;
+    bool skip = g_spriteSkip && g_inResim && g_netActive && who >= 0;
+    if (!skip) {
+        LONG before = g_liveFills;
+        char r = g_animUpdate(self, edx);
+        if (who >= 0 && !g_inResim && g_pendingFill[who].valid && g_liveFills != before) {
+            g_pendingFill[who].valid = false;  // a live decode replaced it
+            ++g_pendingDropped;
+        }
+        return r;
+    }
+    g_skipOwner = who;
     ++g_skipPixels;
     char r = g_animUpdate(self, edx);
     --g_skipPixels;
+    g_skipOwner = -1;
     return r;
+}
+
+extern "C" void __cdecl RecordSkippedFill(const uint8_t* desc, const uint8_t* holder, const uint32_t* pal) {
+    ++g_pixelFillsSkipped;
+    if (g_skipOwner < 0) return;
+    SkippedFill& f = g_lastSkipped[g_skipOwner];
+    __try {
+        memcpy(f.desc, desc, sizeof(f.desc));
+        memcpy(f.holder, holder, sizeof(f.holder));
+        memcpy(f.pal, pal, sizeof(f.pal));
+        f.valid = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        f.valid = false;
+        ++g_fillsLost;
+    }
 }
 
 __declspec(naked) void Thunk_TexFill() {
     __asm {
         cmp g_skipPixels, 0
         jne skip_fill
+        lock inc g_liveFills
         jmp dword ptr [g_texFillOrig]
     skip_fill:
-        inc g_pixelFillsSkipped
+        push dword ptr [esp + 4]  // palette
+        push edx                  // holder
+        push ecx                  // descriptor
+        call RecordSkippedFill
+        add esp, 12
+        mov al, 1
         ret
     }
 }
+
+void CallTexFill(void* desc, void* holder, void* pal) {
+    void* fn = g_texFillOrig;
+    __asm {
+        mov ecx, desc
+        mov edx, holder
+        push pal
+        call fn
+        add esp, 4
+    }
+}
+
+// End of a replay: each character's latest skipped fill becomes pending.
+void RedoSkippedFills() {
+    for (int c = 0; c < 2; ++c) {
+        if (g_lastSkipped[c].valid) g_pendingFill[c] = g_lastSkipped[c];
+        g_lastSkipped[c].valid = false;
+    }
+}
+
+// End of a live (or frozen) v8, before the draw: redo what is still pending.
+void FlushPendingFills() {
+    if (g_inResim) return;
+    for (int c = 0; c < 2; ++c) {
+        SkippedFill& f = g_pendingFill[c];
+        if (!f.valid) continue;
+        f.valid = false;
+        if (!GuardCharObj(c)) continue;  // the fight is gone
+        __try {
+            CallTexFill(f.desc, f.holder, f.pal);
+            ++g_fillsRedone;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ++g_fillsLost;
+        }
+    }
+}
+
+void ResetSkippedFills() { g_lastSkipped[0].valid = g_lastSkipped[1].valid = false; }
 
 void InstallSpriteSkip() {
     HookGame(kAnimUpdateRva, &Hook_AnimUpdate, &g_animUpdate, "animation player update (replays: no sprite pixels)");
@@ -2103,15 +2223,23 @@ bool __fastcall Hook_VoicePlaying(int ch) {
     if (!g_voiceSync || !g_netActive) return g_voicePlayingOrig(ch);
     __try {
         VoiceTrack(g_frame);
+        // Any of the character's entries still playing in fight frames - not
+        // just the first one, as the game asks. Finished entries leave the
+        // table in real time (0x297870 drops those whose playback really
+        // ended), so after a rollback load the restored table held an old,
+        // finished voice ahead of the new one: the first entry said "done"
+        // and the win pose ended 2 frames earlier than in the other copy
+        // (desync, fight 3 of the 2026-12-01 test). Entries finished in fight
+        // frames count as already gone.
         uint8_t* t = VoiceTable();
-        for (int i = 0; i < kVoiceSlots; ++i) {
+        bool r = false;
+        for (int i = 0; i < kVoiceSlots && !r; ++i) {
             if (!*reinterpret_cast<uintptr_t*>(t + i * 0x18) || *reinterpret_cast<int*>(t + i * 0x18 + 4) != ch) continue;
-            bool r = VoicePlayingFrames(i, g_frame);
-            ++g_voiceAnswers;
-            if (!g_inResim && r != g_voicePlayingOrig(ch)) ++g_voiceDiffer;  // vs the real playback (diagnosis)
-            return r;
+            r = VoicePlayingFrames(i, g_frame);
         }
-        return false;
+        ++g_voiceAnswers;
+        if (!g_inResim && r != g_voicePlayingOrig(ch)) ++g_voiceDiffer;  // vs the real playback (diagnosis)
+        return r;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return g_voicePlayingOrig(ch);
     }
@@ -2147,9 +2275,14 @@ struct VoiceSeen {
     bool playing;
 };
 VoiceSeen g_voiceSeen[32];
-unsigned g_voiceLogs = 0;
+unsigned g_voiceLogs = 0, g_seqLogs = 0, g_skipLogs = 0;  // per-fight log caps (VoiceScan resets them)
 void VoiceScan() {
     if (!BattleCurrent() || g_inResim) return;
+    static unsigned s_serial = 0;
+    if (BattleSerial() != s_serial) {  // caps are per fight
+        s_serial = BattleSerial();
+        g_voiceLogs = g_seqLogs = g_skipLogs = 0;
+    }
     __try {
         auto t = static_cast<uint8_t*>(GameRva(0x61DB70));
         for (int i = 0; i < 32; ++i) {
@@ -2158,6 +2291,11 @@ void VoiceScan() {
             VoiceSeen& s = g_voiceSeen[i];
             bool playing = d && *reinterpret_cast<int*>(d + 0x40) != 0;
             if (d != s.data) {
+                if (!d && s.data && g_voiceLogs < 300) {
+                    ++g_voiceLogs;
+                    Log("voice: slot %d emptied at frame %u (sound %08X, %u frames after it entered the table)", i,
+                        g_frame, (unsigned)s.data, g_frame - s.start);
+                }
                 if (d && g_voiceLogs < 300) {
                     ++g_voiceLogs;
                     const uint32_t* f = reinterpret_cast<const uint32_t*>(d);
@@ -2182,7 +2320,7 @@ void VoiceScan() {
 using SeqFn = void(__fastcall*)(void* app, void* edx);
 SeqFn g_seqOrig = nullptr;
 uint32_t g_seqLastVt = 0;
-unsigned g_seqLastN = 0, g_seqLogs = 0;
+unsigned g_seqLastN = 0;
 void __fastcall Hook_Seq(void* app, void* edx) {
     VoiceScan();
     __try {
@@ -2231,6 +2369,35 @@ bool __fastcall Hook_RoundCheck(void* self) {
 }
 void InstallRoundCheckWatch() { HookGame(0x0C1030, &Hook_RoundCheck, &g_checkOrig, "round-call check (diagnosis)"); }
 
+// watch_round=3: every change of the battle phase machine (battle+0x18: current
+// +8, requested +0xC, wait counter battle+0x2C) after a battle step, with the
+// fight frame - to find the phase that lasts longer in one netplay copy.
+void LogBattlePhase(void* battle) {
+    static unsigned s_serial = 0, s_logs = 0;
+    static int s_cur = -1, s_req = -1, s_wait = -1;
+    if (BattleSerial() != s_serial) {
+        s_serial = BattleSerial();
+        s_logs = 0;
+        s_cur = s_req = s_wait = -1;
+    }
+    __try {
+        auto b = static_cast<uint8_t*>(battle);
+        int cur = *reinterpret_cast<int*>(b + 0x20), req = *reinterpret_cast<int*>(b + 0x24),
+            wait = *reinterpret_cast<int*>(b + 0x2C);
+        bool waitEdge = (wait > 0) != (s_wait > 0);
+        if ((cur != s_cur || req != s_req || waitEdge) && s_logs < 2000) {
+            ++s_logs;
+            Log("netplay: battle phase at frame %u%s: %d (requested %d), wait %d, +0x30 %d, +0x58 %d / +0x5C %d", g_frame,
+                g_inResim ? " (re-simulated)" : "", cur, req, wait, *reinterpret_cast<int*>(b + 0x30),
+                *reinterpret_cast<int*>(b + 0x58), *reinterpret_cast<int*>(b + 0x5C));
+        }
+        s_cur = cur;
+        s_req = req;
+        s_wait = wait;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 
 // watch_round=3: the win pose (phase 23) also ends when a player presses a
 // button: per player, 0x2CA040(slot, 0xFFE) - "pressed" bits [RInput+0x14] -
@@ -2241,7 +2408,6 @@ using PressedFn = bool(__fastcall*)(int slot, unsigned mask);
 using Bits14Fn = uint32_t(__fastcall*)(void* self);
 PressedFn g_pressedOrig = nullptr;
 Bits14Fn g_bits14Orig = nullptr;
-unsigned g_skipLogs = 0;
 bool __fastcall Hook_Pressed(int slot, unsigned mask) {
     bool r = g_pressedOrig(slot, mask);
     static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -2279,6 +2445,10 @@ void InvalidateCharSprites() {
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
+    // (Tried 2026-12-01: calling the animation player once more here to decode
+    // the current pose. It made things worse - translucent white boxes at the
+    // round start and characters shaking while standing: the update does more
+    // than decode.)
 }
 uint32_t g_charSnap[kCharRing][2][kCharBytes / 4];
 unsigned g_charSnapFrame[kCharRing];
@@ -2498,7 +2668,7 @@ void RollbackNoteRng(int slot, unsigned ret, unsigned state, unsigned callerEsi,
         uint32_t ret2 = 0, chain[4] = {};
         int nChain = 0;
         void* frames[16] = {};
-        USHORT got = (g_diag || g_netActive) ? RtlCaptureStackBackTrace(0, 16, frames, nullptr) : 0;
+        USHORT got = (g_diag || (g_netActive && DiagOn())) ? RtlCaptureStackBackTrace(0, 16, frames, nullptr) : 0;
         static uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         bool seen = false;
         for (int i = 0; i < got; ++i) {
@@ -2639,9 +2809,9 @@ void RollbackLogResimProfile() {
             g_soundPicksRedirected, g_effectDrawsRedirected, g_displayDrawsRedirected, g_stageDrawsRedirected);
     g_soundPicksRedirected = g_effectDrawsRedirected = g_displayDrawsRedirected = g_stageDrawsRedirected = 0;
     if (g_pixelFillsSkipped || g_spriteCachesReset)
-        Log("  replays: %u sprite pixel fills skipped, %u character sprite caches reset", g_pixelFillsSkipped,
-            g_spriteCachesReset);
-    g_pixelFillsSkipped = g_spriteCachesReset = 0;
+        Log("  replays: %u sprite pixel fills skipped, %u character sprite caches reset; latest per character: %u replaced by a live decode, %u redone before the draw (%u lost)",
+            g_pixelFillsSkipped, g_spriteCachesReset, g_pendingDropped, g_fillsRedone, g_fillsLost);
+    g_pixelFillsSkipped = g_spriteCachesReset = g_pendingDropped = g_fillsRedone = g_fillsLost = 0;
     if (g_gcCatchUps)
         Log("  draw cleanup: %u catch-ups for frames run without a draw, %u waiting resources moved on, %u released at once", g_gcCatchUps,
             g_gcEntriesAdvanced, g_gcReleased);
@@ -2677,6 +2847,7 @@ void RollbackDumpFrames(unsigned first, unsigned last) {
 void RollbackDumpEvents() { DumpNetEvents(); }
 
 bool RollbackWriteCharDump(unsigned frame) {
+    if (!DiagOn()) return false;  // the snapshot ring is only filled with diagnostics on
     int slot = frame % kCharRing;
     if (g_charSnapFrame[slot] != frame || !g_charObj[0]) return false;
     wchar_t path[MAX_PATH];
@@ -2737,6 +2908,7 @@ namespace mod {
 // +0x0C; frames to wait +0x2C), the round state and the two characters'
 // classes. One copy's frame 0 began a battle update earlier than the other's.
 void NoteBattleUpdateStart(void* battle) {
+    if (!DiagOn()) return;
     static unsigned s_serial = 0, s_n = 0;
     if (BattleSerial() != s_serial) {
         s_serial = BattleSerial();

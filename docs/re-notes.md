@@ -1020,6 +1020,63 @@ state that follows drawing or real time, and go to a private copy in netplay:
   The trace rewrites pointers as region + offset and the offline diff
   treats rewritten values as equal when their low 16 bits match.
 
+### Sound-data references outside the restored memory (2026-12-01)
+
+- Two holders outside Main keep a reference to a sound's `RSoundData`
+  (refcount `[+4]`, lock `0x61DEF0`): the channel (`[ch+4]`, plus the
+  playing-instance counters `+0x3C`/`+0x40`, released by the channel cleanup
+  `0x2FEA10`) and the channel's XAudio2 voice object (`[ch+0x28]`, vtable
+  `0x566390`, CRT heap). The voice object takes `[impl+4]` when it is created
+  (`0x2FE0A3`), keeps it across later plays on that channel (the reuse path
+  does not update it) and releases it when destroyed (`0x2FDE10`, from the
+  channel stop `0x2FE590`, which also clears `[ch+0x28]` and runs the cleanup,
+  all under the manager lock `+0x108`).
+- Per-play voice data hold a slice of the character's voice bank (17.5 MB
+  `RMemBlock`), so a leaked reference on one keeps the whole bank alive.
+- The mod lists every holder at each save (inside the save's copy) and, at a
+  load, gives back each reference held at the save but not now.
+
+### Character sprite pages (2026-12-01)
+
+- The animation player (`0x26F110`, player at `LCharacter+0xC8`) compares the
+  frame it needs only with the current slot's cached frame (`+0x898 +
+  2*[+0x846]`); 16 slots, count at `+0x845`. It does not run in every frame
+  (hit-stop, super freeze).
+- Decode: `0x48BEC0` -> `0x2ACF70(ecx = descriptor on the caller's stack:
+  [+0] destination buffer, [+4] flags (0x300000: decode into a temporary
+  buffer first), [+0xA]/[+0xE] size; edx = holder at player+0xC8: [+0] pointer
+  into the loaded sprite data, [+8]/[+0xA] width/height, cleared after the
+  call; stack = 256-colour palette)`. The whole page is written (transparent
+  runs via memset), up to 8 MB. The caller then marks the texture dirty
+  (`[tex+0x36] = 0x100`).
+- Upload: while drawing, from the CPU buffer (draw callback -> `0x2B3604` ...
+  `0x341B00` -> `0x2AA3DB` -> `glTexImage2D`). Re-simulated frames draw
+  nothing, so they never upload.
+
+### Round flow after a KO (2026-12-02)
+
+- Battle phase machine at `battle+0x18`: current `+8` (battle+0x20),
+  requested `+0xC` (`0x0DA0B0` sets it), "just changed" `+4`; wait counter
+  `battle+0x2C`. Update switch at `0x0DC711` (45 phases, table `0x0E1CB4`).
+- A non-final round: KO (round state 0 -> 2) ... phase 20 -> 22 -> 23 (win
+  pose) -> 27 -> 28 -> 31 (wait 10) -> 2 (round call: `0x0C1030` = "phase just
+  changed", queues the round-call task at `0x0DC9C9`; round state 2 -> 1)
+  -> 3 -> 5 -> 6 -> 7 -> 8 (wait 60) -> 9 -> 11 -> 12; round start 1 -> 0.
+- Phase 23 ends on a skip press (`0x2CA040` mask `0xFFE`, or the input
+  manager `0x9F091C`), on `battle+0x74 == 2`, or when `0x298E10` says the
+  winner's voice finished; it then stops every voice (`0x298DE0`) and
+  requests 27.
+- Voice table `0x61DB70` (32 x 0x18: data, character id): `0x297870` empties
+  entries whose `[data+0x40]` is 0 (playback really ended) - in real time.
+  It runs from the voice-play functions (`0x297A96`, `0x297DF1`) and from
+  GameApp::v8 (`0x0928A2`). After a rollback load the restored table can hold
+  finished voices the live table had dropped, so `voice_sync` treats any
+  entry still playing in fight frames as "playing".
+- `0x292440` (phase 27) and several menu paths store `timeGetTime` at
+  `0x9F3554` (read at `0x17D567`, `0x17E6E4`, `0x291299`, `0x2912C7`,
+  `0x2922F3`, `0x292E06`) - looks like an idle timer; not involved in the
+  drift.
+
 ## RNG
 
 During battle, a global `RRandomXor32` in `.data` at RVA `0x5E2428` gets

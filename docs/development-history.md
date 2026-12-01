@@ -506,6 +506,80 @@ Steam P2P API). Built in steps, each tested by the user:
   startup). Game2 held some fight textures for a few fights longer (up to
   ~360 MB) before releasing them - the game's deferred texture release.
 
+**2026-12-01 — sprite glitch after rollbacks (cut-off bodies, white boxes).**
+- A/B: with `sprite_skip=0` none appeared, so the replays' skipped sprite
+  pixel fill was the cause - but without the skip rollbacks cost 23-25 ms
+  instead of 11-15 (replayed object update 1.6-2.3 ms/frame instead of
+  0.2-0.6).
+- **Cause:** sprite pages are uploaded while drawing (draw callback ->
+  `0x2B3604` ... `0x2AA3DB`), from the page's CPU buffer; replays draw
+  nothing. With the fill skipped, the slot marked as holding the replay's
+  last frame kept older pixels. Emptying the sprite cache after the replay
+  makes the next animation update decode again, but in hit-stop and super
+  freezes the animation player does not run, and the game drew that slot:
+  old pixels cropped to the new frame.
+- Failed try: calling the animation player once more after the replay -
+  translucent white boxes at the round start and characters shaking (the
+  update does more than decode).
+- Redoing every skipped fill after the replay fixed the look but cost
+  ~7-10 ms per rollback (a fill writes the whole page, up to 8 MB).
+- **Fix:** a skipped fill's inputs are kept (descriptor, holder with the
+  sprite-data pointer and size, palette - copies, the originals are on the
+  caller's stack). Each character's latest one stays pending after the
+  replay; a live fill for that character drops it, and what is still
+  pending at the end of the object update (v8, right before the draw) is
+  redone. In a fight: ~100 dropped and 1-6 redone per 10 s; no white boxes
+  or shaking, cut-off sprites rare (possibly afterimage slots, which use
+  older poses). 0 desyncs.
+
+**2026-12-01 — diagnostics off; clean netplay baseline.**
+- New `[debug] diagnostics` (default 0) gates the investigation-only work:
+  character fingerprints every netplay frame and dumps every 60 frames
+  (~1,000 files a fight), random-number call stacks, the first-frames logs,
+  HUD and big-allocation probes, the per-allocation leak tracker, the
+  fight-end heap/leak reports, the audio call-site list. The test copies
+  also dropped `[probes]` (21 hooked functions) and `watch_round`. Kept: the
+  frozen-frame character guard (functional), snap2's full-range check, the
+  10 s stats.
+- **Baseline** (two copies, training stage, 150 ms simulated link with
+  jitter, 2% loss and +120 ms spikes, random mashing; ~5.5 min of fights,
+  both copies alike):
+
+  | | per copy |
+  |---|---|
+  | fps per 10 s | median 49, lowest 39-41 |
+  | stalls | ~130 per 10 s (~22% of frames) |
+  | rollbacks | ~61 per 10 s, 5.4 frames re-run each, deepest 13 |
+  | rollback | avg 14.6-15.3 ms, worst 194-285 ms |
+  | load | 8.0 ms |
+  | save (every 2nd frame) | 5.3-5.4 ms (snap2 copy 4.7) |
+  | re-run frame | v7 0.43-0.47, v8 0.28-0.32, save 0.48-0.54 ms |
+  | netplay work per frame | 3.9 ms avg; 28-30 frames over 16.7 ms per 10 s |
+
+- Fight 3 desynced at frame 8276 (the round-start voice roll `0x1B24EF`
+  one frame apart): round 3's KO -> round call (round state 2 -> 1) came
+  at frame 7256 in one copy and 7254 in the other. Fixed below.
+
+**2026-12-02 — round drift after a rollback: stale voice-table entry.**
+- With seeded input the drift repeated at the same frames every run. A
+  battle-phase log (`watch_round=3`: current / requested phase, wait counter
+  per frame) showed the whole 2 frames came from the win pose (phase 23):
+  one copy's final timeline left it at 7152, the other's at 7154 (the skip
+  press). In the early copy, a third run of frame 7152 after a rollback load
+  ended the win pose with no button pressed - through the "winner's voice
+  finished" exit.
+- **Cause:** `voice_sync` answered the voice check (`0x298E10`) from fight
+  frames but, like the game, only for the character's *first* voice-table
+  entry. Finished voices leave the table in real time (`0x297870` drops an
+  entry once its playback has really ended); the load restored the table
+  from the save, putting an old, finished voice back ahead of the new win
+  voice, so "the first entry" was finished.
+- **Fix:** the answer is "playing" if any of the character's entries is
+  still playing in fight frames; entries finished in fight frames count as
+  gone.
+- **Result:** 10 fights in a row, 0 desyncs, round 3's call on frame 7256 in
+  both copies. `watch_round` back off.
+
 ---
 
 ## 4. What we learned about the engine
@@ -699,10 +773,11 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
 
 ## 9. Known limitations
 
-- **Rollback cost:** ~1.2–1.6 ms per save (was ~200 ms in v1), ~12–22 ms for
-  a 7-frame rollback (about one frame at 60 fps), of which loading is 2.5–6 ms.
-- The rollback test runs in training and local Versus only; nothing is
-  networked yet.
+- **Netplay frame rate** (two-copy baseline 2026-12-01, ~200 ms round trip
+  with jitter, loss and spikes): median ~49 fps, lowest ~40. About 22% of
+  frames stall (waiting for the other side, 7-frame prediction limit); a
+  rollback costs ~15 ms on average (load ~8 ms, then ~1.2 ms per re-run
+  frame) and a live save ~5.4 ms every second frame.
 - Shadow memory for snapshots is ~1.2 GB of address space, and the first save
   of a fight takes ~0.3 s.
 - Audio: a load stops sounds started after the loaded save (correct for F2);
@@ -710,36 +785,48 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
 - GPU contents are not restored under rollback (no visible effect). For
   F1/F2: render-to-texture (FBO) contents, compressed/3D textures and mip
   levels other than 0 are not restored.
+- After a rollback, a character's afterimage can rarely show a cut-off pose
+  for a frame (afterimages use older sprite slots, which the sprite-skip redo
+  does not refresh).
 - F1/F2 saving is refused for half a second around heavy transitions
   (restart, big effects).
-- Tested on a single PC.
+- Both players must pick the same stage for now (stage choice is not synced;
+  a different stage once desynced at round starts - possibly the round
+  drift fixed on 2026-12-02, not retested).
+- Steam P2P is not implemented (UDP only); everything is tested with two
+  copies on one PC.
 - All addresses are for one game build (PE timestamp 1617093048).
-- **Netplay:** in sync and stable in the two-copy test at a simulated 150 ms;
-  Steam P2P is not implemented (UDP only); tested on one PC.
-- Frame rate under heavy rollback: median ~53 fps, dips to ~30–40 (a load
-  ~4.7 ms, a replayed frame ~0.8 ms, a save ~2.5 ms).
-- A character sprite can be wrong for one frame after a rollback. Both
-  players must pick the same stage (a different stage desyncs at round
-  starts); stage choice is not synced yet.
-- Diagnostics from the desync and crash hunts are still built in (heap
-  check, allocation/thread/HUD probes, character dumps, round-state log).
+- Investigation diagnostics are still built in, off by default
+  (`[debug] diagnostics`, `[rollback] watch_round`).
 
 ## 10. Next steps
 
 1. ~~Phase 4 — determinism test~~ — done; see the timeline.
-2. **Phase 5 — fast savestate**: done except one optional item. Dirty-page
-   snapshots, desync-free re-simulation of the whole frame update (GameApp
-   v7 + v8), live audio, GPU state checked, diagnostics behind a switch.
-   Optional: shrink the 1.2 GB shadow.
-3. **Phase 6 — netplay** (in progress): driver, simulated link, UDP two-copy
-   test, time sync, checksums, menu macro, cross-process sync and stability
-   at 150 ms, the HUD flicker, scripted test input and the long-run memory
-   hangs are done. For now both players use the same stage (a stage lock);
-   other areas come first: the afterimage desync if it returns, the
-   one-frame sprite glitch, removing the diagnostics, then a steady 60 fps
-   at 150–200 ms, then Steam P2P (lobbies, invites).
-4. **Later — each player picks their own stage**, independent of the
-   opponent. Plan: record fights on the training stage, replay them
-   (`[netplay] mode=3`, which compares every frame's checksum) on each other
-   stage, and fix whatever the stage changes in the fight state until every
-   recording plays back identically on every stage.
+2. **Phase 5 — fast savestate**: done except one optional item (shrink the
+   1.2 GB shadow).
+3. **Phase 6 — netplay** (in progress). Done: driver, simulated link, UDP
+   two-copy test, time sync, checksums, scripted test input, memory leaks
+   (music, voice banks), sprite glitch, round-transition drift, diagnostics
+   behind a switch, clean baseline. Plan (2026-12-01, with the Angel / Arcana
+   Heart 3 research as a reference):
+   1. **Cheaper rollbacks:** break the ~8 ms load into its parts; keep out of
+      saves and loads the memory that does not affect the fight (drawing,
+      audio, texture caches) - Angel copies only ~2.4 MB of listed state; try
+      skipping drawing-only work in re-runs (checked with the replay test).
+      Goal: typical rollback under ~5 ms, worst under ~10 ms.
+   2. **Steady 60 fps at 150-200 ms:** a larger prediction window (10-12
+      frames, bigger save ring) once rollbacks are cheap, input delay that
+      follows the ping, time-sync tuning, a high-resolution waitable timer.
+      Goal: no stalls outside spikes, no frame over 16.7 ms.
+   3. **Sounds through rollback:** keep sounds playing and skip their
+      repeated starts (Angel's per-sound counts) - needs the per-play sound
+      objects outside the restored memory. Afterimage slots after a rollback.
+   4. **Steam P2P:** private tagged channels, a version byte per message,
+      compact variable-length fields, a 500 ms ping that also detects the mod;
+      tell the player when a desync happens.
+4. **Later:** each player picks their own stage (record fights on the
+   training stage, replay them with `[netplay] mode=3` on every other stage,
+   fix differences until all play back identically); compressed replays
+   with a checksum header; hitbox viewer and hide-HUD (look for the game's
+   own debug flags first); controller hot-plug (check XInput vs
+   DirectInput).

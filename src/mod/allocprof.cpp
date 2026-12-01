@@ -378,7 +378,7 @@ int g_numDev = 0;
 CRITICAL_SECTION g_devLock;
 bool g_devLockReady = false;
 void DevNoteAlloc(void* heap, size_t size, void* r) {
-    if (!r || size < 0x100000 || HeapId(heap) != 1 || !g_devLockReady) return;
+    if (!DiagOn() || !r || size < 0x100000 || HeapId(heap) != 1 || !g_devLockReady) return;
     char chain[112];
     ChainText(chain, sizeof(chain));
     EnterCriticalSection(&g_devLock);
@@ -392,7 +392,7 @@ void DevNoteAlloc(void* heap, size_t size, void* r) {
     LeaveCriticalSection(&g_devLock);
 }
 void DevNoteFree(void* heap, void* p) {
-    if (!p || HeapId(heap) != 1 || !g_devLockReady) return;
+    if (!DiagOn() || !p || HeapId(heap) != 1 || !g_devLockReady) return;
     EnterCriticalSection(&g_devLock);
     for (int i = 0; i < g_numDev; ++i)
         if (g_dev[i].p == p) {
@@ -410,7 +410,7 @@ void NoteBigAlloc(void* heap, size_t size, void* r) {
     if (r && g_numBigLive < 512) g_bigLive[g_numBigLive++] = r;
     int live = g_numBigLive;
     LeaveCriticalSection(&g_lock);
-    if (n <= 400) {
+    if (n <= 400 && DiagOn()) {
         char chain[160];
         ChainText(chain, sizeof(chain));
         Log("heap: big alloc #%ld: %u KB in heap %d -> %p, netplay frame %u %s, %s, %d big blocks live | %s", n,
@@ -451,7 +451,7 @@ void NoteBigFree(void* heap, void* p) {
     }
     if (!found && chunk < 0x100000) return;  // log every free of a big block, also one freed again after a load
     LONG n = InterlockedIncrement(&g_bigFrees);
-    if (n <= 400) {
+    if (n <= 400 && DiagOn()) {
         char chain[160];
         ChainText(chain, sizeof(chain));
         Log("heap: big free #%ld: %u KB in heap %d at %p, netplay frame %u %s, %d big blocks live | %s", n,

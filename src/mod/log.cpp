@@ -56,4 +56,11 @@ void Log(const char* fmt, ...) {
     LeaveCriticalSection(&g_lock);
 }
 
+
+namespace {
+bool g_diagOn = false;
+}
+bool DiagOn() { return g_diagOn; }
+void SetDiag(bool on) { g_diagOn = on; }
+
 }  // namespace mod

@@ -308,6 +308,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_padEnabled = GetPrivateProfileIntW(L"hotkeys", L"pad", 1, ini) != 0;
 
     LogInit(console);
+    SetDiag(GetPrivateProfileIntW(L"debug", L"diagnostics", 0, ini) != 0);
     FightProfInit(profileFight);
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceFrequency(&g_frameProfFreq);
@@ -341,6 +342,8 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
     Log("game build check: PE timestamp %lu - supported", stamp);
+    Log("diagnostics (probes, dumps, leak and heap reports) %s ([debug] diagnostics=%d)", DiagOn() ? "on" : "off",
+        DiagOn() ? 1 : 0);
 
     CrashLogInstall();
     LockTrackInstall();

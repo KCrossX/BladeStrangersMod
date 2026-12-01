@@ -658,11 +658,14 @@ void AudioProbeReport(const char* what) {
         g_statResimReplaced = 0;
     }
     static bool dumped = false;
-    if (!dumped) {
+    if (!dumped && DiagOn()) {
         dumped = true;
         AudioDumpLayout();
     }
-    if (!g_numSites) return;
+    if (!g_numSites || !DiagOn()) {
+        g_numSites = 0;
+        return;
+    }
     static const char* const kPhase[] = {"outside the frame update", "in GameApp::v7", "in GameApp::v8"};
     Log("audio probe (%s): sound starts and channel stops by caller", what);
     for (int i = 0; i < g_numSites; ++i) {
