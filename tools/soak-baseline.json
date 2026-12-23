@@ -1,15 +1,15 @@
 ﻿{
     "metrics":  {
-                    "game frames per s (goal 60)":  58.7,
-                    "fps (fight average)":  58.7,
-                    "stalls per 600 frames":  9.25,
-                    "rollbacks per 10 s":  66.45,
-                    "frames re-run per rollback":  4.35,
-                    "rollback ms":  8.12,
-                    "load ms":  3.26,
-                    "save ms":  2.61,
-                    "netplay work ms per frame":  2.68,
-                    "frames over 16.7 ms per 10 s":  5.75
+                    "game frames per s (goal 60)":  59,
+                    "fps (fight average)":  58.55,
+                    "stalls per 600 frames":  9.3,
+                    "rollbacks per 10 s":  66.65,
+                    "frames re-run per rollback":  5.4,
+                    "rollback ms":  8.58,
+                    "load ms":  3.36,
+                    "save ms":  2.58,
+                    "netplay work ms per frame":  2.7,
+                    "frames over 16.7 ms per 10 s":  6.85
                 },
-    "what":  "2026-12-24, 3 fights, e5e48ea"
+    "what":  "2026-12-24, 3 fights, 30ebff3"
 }

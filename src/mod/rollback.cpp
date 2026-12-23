@@ -44,7 +44,7 @@ void VoiceTrackSafe(unsigned f);  // win-pose voice in fight frames (defined bel
 void VoiceOnLoad(unsigned f);
 void VoiceSyncReport();
 void InstallVoiceSync();
-extern bool g_voiceSync;
+extern bool g_voiceSync, g_voiceFixed;
 void InstallOomRelease();      // Device Heap out of memory: release waiting textures (defined below)
 uint32_t CharFingerprint(unsigned frame);
 void InstallRangeHook();  // desync dumps (defined below)
@@ -1044,7 +1044,9 @@ void RollbackInstall(const wchar_t* iniPath) {
     if (g_watchRound) InstallRoundSequenceLog();
     if (g_watchRoundMode == 3) InstallRoundCheckWatch();
     if (g_watchRoundMode == 3) InstallSkipWatch();
-    g_voiceSync = GetPrivateProfileIntW(L"netplay", L"voice_sync", 1, iniPath) != 0;
+    int voiceSync = GetPrivateProfileIntW(L"netplay", L"voice_sync", 2, iniPath);
+    g_voiceSync = voiceSync != 0;
+    g_voiceFixed = voiceSync == 2;
     InstallVoiceSync();
     g_frozenHud = GetPrivateProfileIntW(L"rollback", L"frozen_hud", 0, iniPath) != 0;
     g_frozenUpdate = GetPrivateProfileIntW(L"rollback", L"frozen_update", 4, iniPath);
@@ -2354,6 +2356,26 @@ void InstallSpriteSkip() {
 // Starts are kept per slot with a short history so a rollback load puts
 // back the start each restored entry had.
 bool g_voiceSync = true;  // [netplay] voice_sync
+// voice_sync=2: the wait lasts a fixed number of fight frames from the first
+// question, whatever the audio does. Skipping the win pose really stops the
+// voice; a rollback to before the skip then found it silent, the game dropped
+// its table entry and the re-run ended the wait early (seed 16, 2026-12-24).
+// Idea of the fixed wait: CodeEpsilon-5's Blade Strangers Improvement Mod.
+bool g_voiceFixed = true;
+constexpr unsigned kVoiceWaitFrames = 120;
+struct WaitRec {
+    unsigned frame, start;
+    bool used;
+};
+WaitRec g_waitHist[64];  // by frame: asked then, and the first question of that wait
+
+bool VoiceWaitFixed(unsigned f) {
+    const WaitRec& prev = g_waitHist[(f - 1) % 64];
+    unsigned start = prev.used && prev.frame == f - 1 ? prev.start : f;
+    g_waitHist[f % 64] = {f, start, true};
+    return f - start < kVoiceWaitFrames;
+}
+
 using VoicePlayingFn = bool(__fastcall*)(int ch);
 VoicePlayingFn g_voicePlayingOrig = nullptr;
 struct VoiceRec {
@@ -2383,6 +2405,8 @@ void VoiceTrack(unsigned f) {
 // latest start it had at or before f.
 void VoiceOnLoad(unsigned f) {
     if (!g_voiceSync) return;
+    for (WaitRec& w : g_waitHist)
+        if (w.frame > f) w.used = false;  // questions of the undone frames
     __try {
         uint8_t* t = VoiceTable();
         for (int i = 0; i < kVoiceSlots; ++i) {
@@ -2410,6 +2434,12 @@ bool VoicePlayingFrames(int i, unsigned f) {
 
 bool __fastcall Hook_VoicePlaying(int ch) {
     if (!g_voiceSync || !g_netActive) return g_voicePlayingOrig(ch);
+    if (g_voiceFixed) {
+        bool r = VoiceWaitFixed(g_frame);
+        ++g_voiceAnswers;
+        if (!g_inResim && r != g_voicePlayingOrig(ch)) ++g_voiceDiffer;
+        return r;
+    }
     __try {
         VoiceTrack(g_frame);
         // Any of the character's entries still playing in fight frames - not
@@ -2449,6 +2479,7 @@ void VoiceSyncReport() {
     g_voiceAnswers = g_voiceDiffer = 0;
     memset(g_vCur, 0, sizeof(g_vCur));
     memset(g_vHist, 0, sizeof(g_vHist));
+    memset(g_waitHist, 0, sizeof(g_waitHist));
 }
 
 void InstallVoiceSync() { HookGame(0x298E10, &Hook_VoicePlaying, &g_voicePlayingOrig, "voice playing? (netplay: fight frames)"); }

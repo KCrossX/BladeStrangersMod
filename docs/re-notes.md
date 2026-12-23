@@ -1166,3 +1166,36 @@ save or load (it changes reference counts).
 voice line follows real audio (`0x298E10`; it uses a fixed 120 ticks), sounds
 must play on through a rollback, sprite pixels must stay out of the saves, locks
 must keep their live state.
+
+### The win-pose wait and rollbacks (seed 16, 2026-12-24)
+
+Varied fights, seed 16, fight 4 (`mas` vs `isa`, different stages): after the
+KO at frame 2964 in both copies, the next round was called at frame 3411 in
+one and 3408 in the other; the checksums first differed at 3850. (Checksums
+cover random draws only, and most frames have none, so they notice late and
+"match" on most frames afterwards.)
+
+A second run with one shared stage gave exactly the same frames, and so did
+GekkoNet (`engine=1`). **Cause** (`watch_round=3`): both copies skipped the win
+pose at 3309 (phase 23 -> 27, `0x2CA040` pressed). Leaving phase 23 stops every
+voice for real (`0x298DE0`). One copy then rolled back to before the skip and
+re-ran from 3305: the table entry was restored, but the voice was silent, so the
+entry was dropped (`0x297870`) and the "voice finished" exit fired at 3306. The
+line (129,360 samples, from frame 3278) should have lasted until about 3441.
+
+**Fix:** `voice_sync=2` (default): a fixed 120 fight frames from the first
+question, as BSIM does. **Confirmed** by rerunning both failing cases (runs
+20261224-053329 and -054815): 4 and 3 fights, 0 desyncs, and every round starts
+and ends on the same frame in both copies. In the fight that used to fail, both now
+call the round at 3411, and the answer differed from the real playback 20 and 24
+times, so the case did come up again.
+
+The usual fights (`sol` vs `cul`, own netcode, run 20261224-043257) failed the
+same way at 04:37: KO at 2543 in both, next round at 3005 / 3009. In fight 1 of
+that run the copies also left the last win pose 2 frames apart (8094 / 8092),
+unnoticed because the fight was over. Probably the same cause; not traced.
+
+GekkoNet (`engine=1`), first runs in the game, 2026-12-24: 3 usual fights, 4
+varied (seed 11), one copy closed, one frozen for 5 s: all passed, 0 desyncs,
+with costs close to our own netcode's in the same batch. Both use the same win-pose wait, so
+these passes don't show that GekkoNet avoids the drift.
