@@ -1199,3 +1199,60 @@ GekkoNet (`engine=1`), first runs in the game, 2026-12-24: 3 usual fights, 4
 varied (seed 11), one copy closed, one frozen for 5 s: all passed, 0 desyncs,
 with costs close to our own netcode's in the same batch. Both use the same win-pose wait, so
 these passes don't show that GekkoNet avoids the drift.
+
+## BSIM 0.5.0-rc.1 measured on this PC (2026-12-24)
+
+Own build of `f55a8ab` (32-bit mingw in WSL, test keys on), in a separate copy of the game
+(`game3\`). Offline training, F3 = GekkoNet stress test and F4 = rollback stress test, both going
+back 7 ticks on **every** tick. "F4" below is its stage with one save per rollback, as online.
+
+| | Training stage | UFO stage |
+|---|---|---|
+| F3, everything per tick: average / worst | 5.29 / 12.48 ms | 6.59 / 9.81 ms |
+| F4, everything per tick: average / worst | 5.75 / 13.87 ms | 6.81 / 9.28 ms |
+| One save | 1.20 ms | 1.28 ms |
+| One load | 2.28 ms | 2.44 ms |
+| One game tick | 0.26 ms | 0.36 ms |
+| Drawing one frame | 3.83 ms | 4.44 ms |
+
+**These numbers are from a much faster PC than the game asks for.** Its minimum specs are a 2 GHz
+Core Duo (two cores) and "An OpenGL compatible GPU". Nothing has been measured on a PC near that, so
+the room left in a 16.7 ms frame here says nothing about the minimum. The same goes for our own mod's
+numbers, whose saves also use three helper threads.
+
+All replays matched in F3 and in the fixed-length F4 stages, on both stages.
+
+**Crash:** the game closed itself about 23 s after the second F4 began its last part (`abort`, tick
+27386, RVAs `35A6EF 2FF7CA 2A4294 2A43C8 2E68C9 08C9FB 0DBB90 091AB1`).
+- Known, from the log and the crash dump: it happened in the fight teardown, while releasing the
+  music object at `0x61D55C`. The heap was **BGM** (`RFixedSizeHeap` at index 2), and dlmalloc found
+  its free list damaged. BSIM's double-free check, which looks at the block's own header, logged nothing.
+- Known: BSIM saves Main and Device Heap, not BGM. In both F4 runs the match ended while the last
+  part ("through a round change") was still rolling back 7 ticks on every tick. The first run
+  survived that, the second one crashed.
+- Likely, not proven: the test replayed the teardown, so music was freed more than once, in a heap
+  that no load had put back. The damage may come from either run. To check: a fresh start, F4, and
+  leave the match during the last part; then the same with F4 finished first.
+- Online play should not be affected if a match is only torn down once its last tick is final; the
+  online code waits for a confirmed end of the round. Not tested.
+
+## Drawing speedups as a BSIM extension (2026-12-24)
+
+First version of `bsim_drawing.dll`, on a local branch. The game gets all its newer OpenGL functions from
+`wglGetProcAddress` (import `0x44E254`), so the extension hands out its own there, instead of searching
+for the pointers like `src/mod/glfast.cpp`. It drops its answers when the OpenGL context changes.
+
+Offline training on an i7-9750H with an RTX 2070, far above the minimum specs. A test-only loader switched
+between the three states every 140 frames in the same fight. Time from the end of the tick to `SwapBuffers`,
+average of the medians of three readings:
+
+| | Training stage | UFO stage |
+|---|---|---|
+| Off | 2.65 ms | 3.77 ms |
+| Answers remembered | 1.57 ms | 2.16 ms |
+| Also no error checks | 0.49 ms | 0.76 ms |
+
+- This is the time the game's thread needs, including its waits for the driver. The driver's own thread and
+  the graphics card still do their work, and time inside `SwapBuffers` isn't counted. So a slow PC may gain
+  less than this, or more. Not measured.
+- Not tested: online, AMD or Intel graphics, Wine, and a change of the OpenGL context (none was logged).

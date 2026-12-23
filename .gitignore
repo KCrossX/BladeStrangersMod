@@ -2,6 +2,8 @@
 /game/
 # Second game copy for the two-copy netplay test (exe + DLLs + a junction to game\fsroot)
 /game2/
+# Third game copy, with BSIM instead of our mod
+/game3/
 # Third-party binaries kept for reference (e.g. other rollback mods)
 /New folder/
 /build/
