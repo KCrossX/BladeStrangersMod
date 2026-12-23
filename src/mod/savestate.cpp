@@ -100,7 +100,7 @@ int g_numKeep = 0, g_capKeep = 0, g_numStrong = 0;
 // keeps the audio manager, its channels and sound-data reference counts live
 // (audio.cpp). Needs audio_private=1 (per-sound objects outside Main).
 bool g_audioLive = false;
-bool g_audioKeepNewer = false;  // [savestate] audio_keep_newer (experimental, crashes)
+bool g_audioKeepNewer = true;  // [savestate] audio_keep_newer: rollbacks keep newer sounds playing
 int g_audioRangesKept = 0;
 
 // Live state of each lock candidate, captured at every load (sized at scan time:
@@ -679,6 +679,16 @@ double CpLap(LARGE_INTEGER& t) {
     return ms;
 }
 
+// The frame pacer's clock ([0x5F36AC], in the snapshotted startup stack frame):
+// last frame time (+0x28 length, +0x30 stamp), +0x58 pacing stamp, +0x70..0x7F
+// fps statistics. A load used to rewind the stamps, so the next frame counted the
+// rewound time again and the game ran that many extra updates: netplay fights ran
+// at 67 frames a second, and replays with scripted rollbacks at 100.
+struct ClockField {
+    int off, n;
+};
+constexpr ClockField kClockFields[] = {{0x28, 0x10}, {0x58, 8}, {0x70, 0x10}};
+
 void CopyAll(bool toSnapshot) {
     if (!g_cpFreq.QuadPart) QueryPerformanceFrequency(&g_cpFreq);
     LARGE_INTEGER cpt;
@@ -710,11 +720,22 @@ void CopyAll(bool toSnapshot) {
     if (suspend) SuspendOthers();
     else g_numSuspended = 0;
     if (!toSnapshot && g_audioLive) AudioHoldersAtLoad();
+    BYTE* pacer = toSnapshot ? nullptr : *static_cast<BYTE**>(GameRva(rva::kPacerGlobal));
+    BYTE clock[0x28];
+    int clockN = 0;
+    if (pacer)
+        for (const ClockField& f : kClockFields) memcpy(clock + clockN, pacer + f.off, f.n), clockN += f.n;
+    auto keepClock = [&] {
+        int at = 0;
+        if (pacer)
+            for (const ClockField& f : kClockFields) memcpy(pacer + f.off, clock + at, f.n), at += f.n;
+    };
     lap[2] = CpLap(cpt);
     if (g_useSnap2) {
         unsigned threads = (unsigned)g_numSuspended;
         bool baseline = g_snap2NeedBaseline;  // CopySnap2 clears it
         CopySnap2(toSnapshot);
+        keepClock();
         if (toSnapshot && g_audioLive) AudioHoldersAtCopy();
         lap[3] = CpLap(cpt);
         ResumeOthers();
@@ -748,6 +769,7 @@ void CopyAll(bool toSnapshot) {
             memcpy(b.src, b.copy, b.size);
         }
     }
+    keepClock();
     if (toSnapshot && g_audioLive) AudioHoldersAtCopy();
     ResumeOthers();
     while (nlocks) LeaveCriticalSection(locks[--nlocks]);
@@ -814,7 +836,7 @@ void SaveStateConfigure(const wchar_t* iniPath) {
     g_suspendOnSave = GetPrivateProfileIntW(L"savestate", L"suspend_on_save", 0, iniPath) != 0;
     g_audioLive = GetPrivateProfileIntW(L"savestate", L"audio_live", 1, iniPath) != 0 &&
                   GetPrivateProfileIntW(L"savestate", L"audio_private", 1, iniPath) != 0;
-    g_audioKeepNewer = GetPrivateProfileIntW(L"savestate", L"audio_keep_newer", 0, iniPath) != 0;
+    g_audioKeepNewer = GetPrivateProfileIntW(L"savestate", L"audio_keep_newer", 1, iniPath) != 0;
     Log("savestate: %s", g_audioLive ? "sounds keep playing through saves and loads (audio_live=1); a load stops "
                                        "only sounds started after the loaded save"
                                      : "every save and load stops all sounds");
@@ -1054,10 +1076,9 @@ bool SaveStateRingLoad(int back, RingTimes* times) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     if (!g_state.valid || !g_useSnap2 || BattleCurrent() != g_state.battle || back >= Snap2Saves()) return false;
-    // Live audio: stop the sounds started in the frames being rewound (their
-    // per-play RSoundData lives in the restored heap); re-simulation starts
-    // them again. Keeping them playing (AudioRollbackLoad, audio_keep_newer=1)
-    // crashed: the sound later released data the restore had freed.
+    // Live audio: sounds started in the frames being rewound play on for the
+    // re-simulation to take over (audio_keep_newer=0: they are stopped, and
+    // re-simulation starts them again).
     tm.sounds = !g_audioLive        ? AudioStopAll()
                 : g_audioKeepNewer ? AudioRollbackLoad(back)
                                    : AudioStopNewerThan(back);

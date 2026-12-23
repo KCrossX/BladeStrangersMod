@@ -725,7 +725,7 @@ music included. Now (`[savestate] audio_private=1`, `audio_live=1`):
    replays it on their sound data: both instance counters decremented, then
    the reference released with the game's own logic.
 
-Failed attempts on the way:
+Failed attempts on the way (rollbacks keep newer sounds since 2026-12-23, below):
 - Keeping every sound playing and writing live reference counts back after
   the restore: heap corruption (`0x298CE1` -> ... -> heap free writing past
   the arena end) and a worker calling freed memory. Objects that did not
@@ -737,12 +737,17 @@ Failed attempts on the way:
 - Without step 4, characters' voices faded out within one or two F12 fights
   and stayed gone (voices wait for the instance counters).
 
-Result: 4 F12 fights in a row, voices 328 / 518 / 515 / 354 starts, no
-crash, 0 desyncs in 603 rollbacks. Under rollback, sounds started in the
-rewound frames restart (up to 7 frames in the test, ~1-3 in real netplay).
-Keeping them playing would need per-play `RSoundData` out of Main with a
-delayed free; the experimental path is `[savestate] audio_keep_newer=1`
-(crashes as is).
+Result (2026-11-27): 4 F12 fights in a row, voices 328 / 518 / 515 / 354 starts, no
+crash, 0 desyncs in 603 rollbacks. **Sounds through rollbacks (2026-12-23, `[savestate] audio_keep_newer=1`):**
+a sound started since the target save plays on. Before the load its channel
+(`+4` data, `+8` = data `+0xC`) and voice object (`+4`) are pointed at a private
+copy of the `RSoundData` and of the two objects at `+0xC` / `+0x10`; the
+samples (`[[data+0x10]+0x10]`, length `+0x24`) lie in banks loaded at the fight
+start. A re-simulated start of the same samples hands the channel the new
+object with its references and counters (`+0x3C`, `+0x40`); one already heard
+to the end is dropped; the rest is stopped after the re-run. `0x2F5D50` takes
+its sound data by value: skipping it must release that reference. A channel is
+free (`0x2F59C0`) when `[ch+4]` is 0.
 
 Also: `[hotkeys] pad=1` - right stick click = save, left stick click = load
 on any XInput pad.
@@ -1052,6 +1057,18 @@ state that follows drawing or real time, and go to a private copy in netplay:
 - Upload: while drawing, from the CPU buffer (draw callback -> `0x2B3604` ...
   `0x341B00` -> `0x2AA3DB` -> `glTexImage2D`). Re-simulated frames draw
   nothing, so they never upload.
+
+### Frame clock and update loop (2026-12-23)
+
+- Pacer / app object at `[0x5F36AC]` (startup stack frame): `+0x28` last frame
+  length (us, double), `+0x30` stamp of the last frame, `+0x3C` speed factor,
+  `+0x44` step passed to the updates (frames), `+0x4C` time left over, `+0x58`
+  pacing stamp, `+0x60` target fps, `+0x70..0x7F` fps statistics, `+0xB9` 1 =
+  measured time / 0 = always one frame, `+0xB8` 1 = round to whole frames
+  (`0x2B3D60`).
+- `appUpdate` (`0x2B2830`): time left over += step (at most 5 frames); runs GameApp::v7
+  (vfunc `+0x1C`) once per whole frame, a further one only with >= 1.5 left;
+  v8 (`+0x20`) once after the loop.
 
 ### Round flow after a KO (2026-12-02)
 

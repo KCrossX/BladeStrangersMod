@@ -31,6 +31,11 @@ void Snap2DescribeAddr(const void* addr, char* out, int cap);
 void Snap2SetVerify(bool on);
 void Snap2FlushDiag();
 int Snap2Saves();           // saves currently reachable
+// Leave the whole pages inside [p, p+bytes) out of saves and loads (skip=true),
+// or track them again (false). For memory whose content does not matter after
+// a load (sprite page buffers). Returns the pages changed. Clear: all back.
+int Snap2SkipRange(const void* p, size_t bytes, bool skip);
+void Snap2SkipClear();
 
 struct Snap2Stats {
     unsigned dirtyPages;     // pages handled by the last operation

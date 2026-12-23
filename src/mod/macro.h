@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 namespace mod {
 // Menu macro: record the trip from the title screen into a fight once, then
@@ -22,4 +23,13 @@ bool MacroPop(void* queue, void* out, bool* ret);
 const char* MacroStatus();
 // battle.cpp, right after RInput::update: records the object's resulting state.
 void MacroAfterInputUpdate(void* rinput);
+// For unattended runs (autotest.cpp). Screen = the game mode's vtable RVA.
+uint32_t MacroCurrentScreen();
+bool MacroPlaying();
+bool MacroKnows(uint32_t screen);  // the recording has steps on this screen
+// Plays the recording from its first step on `fromScreen` (0 = the start).
+bool MacroPlay(uint32_t fromScreen);
+// Presses confirm once a second with the recording's own press.
+void MacroPulseConfirm(uint32_t frame);
+void MacroRelease();  // real devices again
 }  // namespace mod

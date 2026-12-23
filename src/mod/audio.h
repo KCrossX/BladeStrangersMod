@@ -45,10 +45,10 @@ int AudioStopNewerThan(int back);
 // releases of sounds that ended between the loaded save and the load.
 int AudioAfterLoad();
 
-// Rollback (F12): a ring load keeps every sound; sounds newer than the target
-// save become pending (their data's reference is given back after the
-// restore). Re-simulated plays that match the live frame's start are skipped;
-// AudioRollbackDone stops pending sounds the corrected run never started.
+// Rollback: a ring load lets the sounds started since the target save play on
+// (on private copies of their data). A re-simulated start of the same sound takes
+// it over instead of starting it again; AudioRollbackDone stops the sounds the
+// corrected run never started.
 int AudioRollbackLoad(int back);
 int AudioRollbackDone();
 void AudioProbeReport(const char* what);

@@ -30,6 +30,9 @@ bool RollbackInResim();  // inside a re-simulated frame (F12 test)
 unsigned RollbackCurrentFrame();  // F12 test frame being simulated
 void NoteBattleUpdateStart(void* battle);  // fight-start alignment log (first 30 updates)
 bool RollbackActive();
+// A Device Heap block is being freed (allocprof): a sprite buffer left out of
+// the snapshot goes back to normal tracking first.
+void RollbackNoteDeviceFree(void* p);
 bool RollbackCharClasses(uint32_t out[2]);  // fighters' vtable RVAs (P1, P2) once found in a netplay fight
 int RollbackFrame(void* battle);  // replaces the battle step while active
 void RollbackOnFrame();           // render thread, once per frame (stats)

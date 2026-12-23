@@ -26,6 +26,10 @@ bool PacingFrameBehind();
 // slower in real time; no frame is skipped or repeated).
 void PacingDelayNextFrame(double ms);
 void PacingConsumeFrame();
+// [pacing] net_clock: in netplay fights the game runs one update per drawn frame
+// and the netplay driver alone catches up missed ones.
+bool PacingNetClock();
+void PacingNoteUpdate();  // a mode update ran (statistics)
 // Plays `count` beeps without blocking the caller (mode feedback).
 void BeepAsync(unsigned freq, unsigned ms, int count);
 }  // namespace mod

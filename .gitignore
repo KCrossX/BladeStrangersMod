@@ -16,3 +16,5 @@
 desync_chars_*.bin
 chars_trace.bin
 macro.bin
+# Unattended test runs (tools/soak.ps1): logs and reports
+/test-runs/

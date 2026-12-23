@@ -90,6 +90,7 @@ struct Region {
     ULONG_PTR* wbuf;   // arenas: this region's own write-watch results (queries run in parallel)
     size_t wn;         // entries in wbuf from the last query
     uint8_t* stepBit;  // outside-write diagnostic: page written by the last battle step
+    uint8_t* skip;     // arenas: pages left out of saves and loads (Snap2SkipRange), lazily allocated
 };
 Region g_regions[10];
 int g_numRegions = 0;
@@ -154,6 +155,24 @@ unsigned g_saveCounter = 1;  // first full check after 120 saves
 double g_ldPh[6];
 unsigned g_ldN = 0;
 double g_ldLogPages = 0, g_ldTouched = 0, g_ldResetMB = 0;
+// Pages left out (Snap2SkipRange), summed until Snap2ProfileLog.
+double g_skipSaved = 0, g_skipLoaded = 0, g_skipPagesNow = 0;
+// Every range left out, with the save it began after. A load to that save or an
+// earlier one goes back to when the memory was something else (another block,
+// free memory with heap bookkeeping in it): the pages were not saved since, so
+// all of them are put back from the shadow, which still holds the content of
+// that last save. Kept after the range is given back, for the same reason.
+struct SkipRec {
+    int region;
+    size_t p0, p1;
+    unsigned after;  // g_saveId when it began
+    bool active;
+};
+constexpr int kSkipRecs = 512;
+SkipRec g_skipRecs[kSkipRecs];
+int g_numSkipRecs = 0;
+unsigned g_saveId = 0;  // id of the latest save (loads count it back)
+unsigned g_skipUndone = 0;
 
 double MsSince(const LARGE_INTEGER& a) {
     LARGE_INTEGER b;
@@ -195,6 +214,7 @@ void AddRegion(unsigned char* base, size_t size, bool ww) {
     for (size_t i = 0; i < r.pages; ++i) r.mark[i] = kUnset;
     r.usedEnd = 0;
     r.wn = 0;
+    r.skip = nullptr;
     r.stepBit = nullptr;
     r.wbuf = ww ? static_cast<ULONG_PTR*>(
                       VirtualAlloc(nullptr, r.pages * sizeof(ULONG_PTR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))
@@ -527,6 +547,12 @@ bool Snap2IsHelperThread(DWORD tid) {
 void Snap2ProfileLog() {
     if (!g_profSaves) return;
     double n = g_profSaves;
+    if (g_skipPagesNow > 0 || g_skipSaved > 0)
+        Log("  snap2 pages left out (sprite buffers): %.0f now; per save %.1f, per load %.1f; ranges undone by loads %u", g_skipPagesNow,
+            g_skipSaved / n, g_ldN ? g_skipLoaded / g_ldN : 0.0, g_skipUndone);
+    g_skipUndone = 0;
+    g_skipSaved = 0;
+    g_skipLoaded = 0;
     for (int ri = 0; ri < g_numRegions && ri < kProfRegions; ++ri) {
         const Region& r = g_regions[ri];
         const char* kind = ri < g_numRegions - 2 ? "arena" : ri == g_numRegions - 2 ? ".data" : "frame";
@@ -713,7 +739,12 @@ void Snap2Drop() {
         g_regions[i].wbuf = nullptr;
         if (g_regions[i].stepBit) VirtualFree(g_regions[i].stepBit, 0, MEM_RELEASE);
         g_regions[i].stepBit = nullptr;
+        if (g_regions[i].skip) VirtualFree(g_regions[i].skip, 0, MEM_RELEASE);
+        g_regions[i].skip = nullptr;
     }
+    g_skipPagesNow = 0;
+    g_numSkipRecs = 0;
+    g_saveId = 0;
     g_numRegions = 0;
     g_shadowPool.Free();
     g_logPool.Free();
@@ -894,6 +925,10 @@ void Snap2Save(int ring) {
                     if (!g_prof[ri].firstOutside) g_prof[ri].firstOutside = (unsigned)p;
                 }
                 if (p < r.pages) {
+                    if (r.skip && r.skip[p]) {
+                        ++g_skipSaved;
+                        continue;
+                    }
                     if (CommitPage(ri, p, log, &bytes)) ++regionPages;
                     else NoteCommitFailure(ri, p);
                 }
@@ -920,6 +955,7 @@ void Snap2Save(int ring) {
     }
     ++g_profSaves;
     ++g_saveCounter;
+    ++g_saveId;
     // Outside-write diagnostic: the step's page marks are used up by this save.
     if (g_stepMarked) {
         for (size_t k = 0; k < g_stepListN; ++k) g_regions[g_stepList[k].region].stepBit[g_stepList[k].page] = 0;
@@ -996,6 +1032,10 @@ bool Snap2Load(int back) {
     g_touched.n = 0;
     auto note = [&](int ri, size_t p, uint32_t src) {
         Region& r = g_regions[ri];
+        if (r.skip && r.skip[p]) {  // left out: keeps its live content
+            ++g_skipLoaded;
+            return;
+        }
         if (r.mark[p] == kUnset) {
             g_touched.Add({(uint16_t)ri, (uint32_t)p, 0});
             touch(ri, p);
@@ -1010,6 +1050,30 @@ bool Snap2Load(int back) {
         ph[i] += 1000.0 * double(lp1.QuadPart - lp0.QuadPart) / double(g_freq.QuadPart);
         lp0 = lp1;
     };
+    // 0. Ranges left out since after the target save (or later): track them again
+    //    and restore them whole.
+    {
+        unsigned target = g_saveId - (unsigned)back;
+        int kept = 0;
+        for (int i = 0; i < g_numSkipRecs; ++i) {
+            const SkipRec s = g_skipRecs[i];
+            if (s.after < target) {
+                g_skipRecs[kept++] = s;
+                continue;
+            }
+            Region& r = g_regions[s.region];
+            for (size_t p = s.p0; p < s.p1; ++p) {
+                if (r.skip && s.active && r.skip[p]) {
+                    r.skip[p] = 0;
+                    --g_skipPagesNow;
+                }
+                if (r.slot[p] != kNoSlot) note(s.region, p, kFromShadow);
+            }
+            ++g_skipUndone;
+        }
+        g_numSkipRecs = kept;
+        g_saveId = target;
+    }
     // 1. Pages written since the latest save.
     QueryArenas(false, false);
     for (int ri = 0; ri < g_numRegions; ++ri) {
@@ -1126,5 +1190,60 @@ void Snap2SetVerify(bool on) { g_verify = on; }
 void Snap2FlushDiag() {
     for (int i = 0; i < g_numDiagMsg; ++i) Log("%s", g_diagMsg[i]);
     g_numDiagMsg = 0;
+}
+}  // namespace mod
+
+namespace mod {
+// Pages left out of saves and loads: only whole pages inside [p, p + bytes).
+// A page that is skipped is neither committed (its shadow goes stale) nor
+// restored (it keeps its live content); when the range is given back, later
+// writes are tracked again and their before-images come from that stale
+// shadow - fine for memory whose content did not matter while it was left out.
+int Snap2SkipRange(const void* p, size_t bytes, bool skip) {
+    auto lo = reinterpret_cast<uintptr_t>(p), hi = lo + bytes;
+    for (int ri = 0; ri < g_numRegions; ++ri) {
+        Region& r = g_regions[ri];
+        auto base = reinterpret_cast<uintptr_t>(r.base);
+        if (!r.writeWatch || lo < base || hi > base + r.size) continue;
+        size_t p0 = (lo - base + kPage - 1) / kPage, p1 = (hi - base) / kPage;
+        if (p1 <= p0) return 0;
+        if (!r.skip) {
+            if (!skip) return 0;
+            r.skip = static_cast<uint8_t*>(VirtualAlloc(nullptr, r.pages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!r.skip) return 0;
+        }
+        if (p1 > r.pages) p1 = r.pages;
+        if (skip) {
+            if (g_numSkipRecs == kSkipRecs) {  // drop ended ranges no reachable save predates
+                int kept = 0;
+                for (int i = 0; i < g_numSkipRecs; ++i)
+                    if (g_skipRecs[i].active || g_skipRecs[i].after + kMaxRing >= g_saveId) g_skipRecs[kept++] = g_skipRecs[i];
+                g_numSkipRecs = kept;
+            }
+            if (g_numSkipRecs == kSkipRecs) return 0;
+            g_skipRecs[g_numSkipRecs++] = {ri, p0, p1, g_saveId, true};
+        } else {
+            for (int i = 0; i < g_numSkipRecs; ++i)
+                if (g_skipRecs[i].region == ri && g_skipRecs[i].p0 == p0 && g_skipRecs[i].p1 == p1) g_skipRecs[i].active = false;
+        }
+        int changed = 0;
+        for (size_t q = p0; q < p1; ++q) {
+            if (r.skip[q] == (uint8_t)skip) continue;
+            r.skip[q] = (uint8_t)skip;
+            ++changed;
+        }
+        g_skipPagesNow += skip ? changed : -changed;
+        return changed;
+    }
+    return 0;
+}
+
+// The shadow is stale for those pages: the next save starts from a new baseline.
+void Snap2SkipClear() {
+    if (g_skipPagesNow > 0 || g_numSkipRecs) g_baseline = false;
+    g_numSkipRecs = 0;
+    for (int ri = 0; ri < g_numRegions; ++ri)
+        if (g_regions[ri].skip) memset(g_regions[ri].skip, 0, g_regions[ri].pages);
+    g_skipPagesNow = 0;
 }
 }  // namespace mod

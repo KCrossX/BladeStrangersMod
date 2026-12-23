@@ -33,7 +33,7 @@ wchar_t g_path[MAX_PATH];
 Event* g_ev = nullptr;
 int g_numEv = 0;
 
-enum Mode { kIdle, kRecording, kPlaying } g_state = kIdle;
+enum Mode { kIdle, kRecording, kPlaying, kPulsing } g_state = kIdle;
 uint32_t g_frame = 0;        // presented frames (macro clock)
 uint32_t g_curMode = 0;      // current game mode vtable RVA
 uint32_t g_modeSince = 0;    // frame the current mode began
@@ -163,6 +163,22 @@ void Advance() {
         ++g_next;
     }
     StopPlayback("end of the recording");
+}
+
+// Hands one press (or its release) to the devices the recording drives.
+bool FindPress(uint8_t slot, const Event** down, const Event** up) {
+    for (int i = 0; i + 1 < g_numEv; ++i) {
+        uint32_t b;
+        memcpy(&b, g_ev[i].state, 4);
+        if (g_ev[i].slot != slot || b != 3) continue;  // 3 = confirm in the menus
+        *down = &g_ev[i];
+        for (int k = i + 1; k < g_numEv; ++k)
+            if (g_ev[k].slot == slot) {
+                *up = &g_ev[k];
+                return true;
+            }
+    }
+    return false;
 }
 
 bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -305,6 +321,48 @@ bool MacroPop(void* queue, void* out, bool* ret) {
     *ret = true;
     g_playChanged[slot] = false;
     return true;
+}
+
+uint32_t MacroCurrentScreen() { return ModeRva(); }
+bool MacroPlaying() { return g_state == kPlaying; }
+bool MacroKnows(uint32_t screen) {
+    if (!g_numEv && !Load()) return false;
+    for (int i = 0; i < g_numEv; ++i)
+        if (screen && g_ev[i].mode == screen) return true;
+    return false;
+}
+
+bool MacroPlay(uint32_t fromScreen) {
+    if (g_state == kRecording) return false;
+    int first = 0;
+    if (fromScreen) {
+        if (!g_numEv && !Load()) return false;
+        while (first < g_numEv && g_ev[first].mode != fromScreen) ++first;
+        if (first == g_numEv) return false;
+    }
+    g_state = kIdle;
+    StartPlayback();
+    if (g_state != kPlaying) return false;
+    g_next = first;
+    return true;
+}
+
+void MacroPulseConfirm(uint32_t frame) {
+    if (g_state == kRecording || g_state == kPlaying) return;
+    if (g_state != kPulsing) {
+        memset(g_playUsed, 0, sizeof(g_playUsed));
+        g_state = kPulsing;
+    }
+    for (uint8_t slot = 0; slot < kSlots; ++slot) {
+        const Event *down, *up;
+        if (!FindPress(slot, &down, &up)) continue;
+        memcpy(g_play[slot], (frame % 60 < 8 ? down : up)->state, kStateBytes);
+        g_playUsed[slot] = true;
+    }
+}
+
+void MacroRelease() {
+    if (g_state == kPlaying || g_state == kPulsing) g_state = kIdle;
 }
 
 }  // namespace mod

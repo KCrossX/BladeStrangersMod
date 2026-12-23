@@ -1,0 +1,15 @@
+{
+    "what":  "2026-12-23, 3 fights, 206f6ce + sprite buffers left out + frame clock kept live",
+    "metrics":  {
+                    "game frames per s (goal 60)":  57.5,
+                    "fps (fight average)":  59.15,
+                    "stalls per 600 frames":  18.05,
+                    "rollbacks per 10 s":  66.2,
+                    "frames re-run per rollback":  4.45,
+                    "rollback ms":  7.32,
+                    "load ms":  2.87,
+                    "save ms":  2.36,
+                    "netplay work ms per frame":  2.36,
+                    "frames over 16.7 ms per 10 s":  3.35
+                }
+}

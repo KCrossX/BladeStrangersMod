@@ -3,6 +3,7 @@
 #include "../proxy/proxy.h"
 #include "arena.h"
 #include "audio.h"
+#include "autotest.h"
 #include "frameprof.h"
 #include "fightprof.h"
 #include "glfast.h"
@@ -123,6 +124,7 @@ void OnFrame() {
     DWORD fgPid = 0;
     if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
     MacroOnFrame(fgPid == GetCurrentProcessId());  // its End key works in every copy
+    AutoTestOnFrame();
     if (fgPid == GetCurrentProcessId()) {
         // F1/F2/F11 are ignored while a test owns the savestate.
         bool busy = DeterminismActive() || RollbackActive();
@@ -303,6 +305,10 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     wchar_t ini[MAX_PATH];
     GetModuleFileNameW(nullptr, ini, MAX_PATH);
     if (wchar_t* slash = wcsrchr(ini, L'\\')) lstrcpyW(slash + 1, L"bsmod.ini");
+    // tools\soak.ps1 points test runs at their own settings file.
+    wchar_t testIni[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW(L"BSMOD_INI", testIni, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) lstrcpyW(ini, testIni);
     bool console = GetPrivateProfileIntW(L"debug", L"console", 1, ini) != 0;
     bool profileFight = GetPrivateProfileIntW(L"debug", L"profile_fight", 0, ini) != 0;
     g_padEnabled = GetPrivateProfileIntW(L"hotkeys", L"pad", 1, ini) != 0;
@@ -362,6 +368,7 @@ BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     RollbackInstall(ini);
     NetplayInstall(ini);
     MacroInstall(ini);
+    AutoTestInstall(ini);
     AudioProbeInstall();
     ProbesInstallFromIni(ini);
 

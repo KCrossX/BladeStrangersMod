@@ -111,8 +111,8 @@ void NoteSoundData(uintptr_t data) {
 namespace mod {
 extern int g_epoch;
 extern int g_chanStamp[32];
-bool AudioResimSkip(int idx, uintptr_t data);  // below
-void AudioRecordLivePlay(int idx, uintptr_t data);
+bool AudioTakeOver(uintptr_t data);  // below
+void RecordPlay(int idx, uintptr_t data);
 void AudioClearChannelForResim(int idx);
 extern uintptr_t g_chanData[32];
 }  // namespace mod
@@ -122,14 +122,14 @@ extern "C" int __cdecl AudioNotePlay(uintptr_t mgr, int idx, uintptr_t data, uin
     (void)mgr;
     mod::NoteSoundData(data);
     if (idx < 0 || idx >= 32) return 0;
-    if (mod::AudioResimSkip(idx, data)) {
+    if (mod::AudioTakeOver(data)) {
         mod::Note(2, idx, ret);
         return 1;
     }
     mod::AudioClearChannelForResim(idx);
     mod::g_chanStamp[idx] = mod::g_epoch;  // started after the latest save
     mod::g_chanData[idx] = data;
-    mod::AudioRecordLivePlay(idx, data);
+    mod::RecordPlay(idx, data);
     mod::Note(0, idx, ret);
     return 0;
 }
@@ -288,6 +288,7 @@ bool g_haveHeldAtCopy = false;
 
 // Every sound-data reference the channels and their voice objects hold now.
 // Reads only (no locks): also runs while the other threads are suspended.
+bool IsSoundCopy(uintptr_t p);  // below
 void CaptureHolders(Holders& out) {
     out.n = 0;
     BYTE* mgr = Manager();
@@ -303,11 +304,11 @@ void CaptureHolders(Holders& out) {
         if (dup) continue;
         seen[nSeen++] = ch;
         uintptr_t d = *reinterpret_cast<uintptr_t*>(ch + 4);
-        if (d && out.n < kMaxHolders) out.h[out.n++] = {d, 0};
+        if (d && !IsSoundCopy(d) && out.n < kMaxHolders) out.h[out.n++] = {d, 0};
         BYTE* impl = *reinterpret_cast<BYTE**>(ch + 0x28);
         if (impl && *reinterpret_cast<uintptr_t*>(impl) == implVt) {
             uintptr_t di = *reinterpret_cast<uintptr_t*>(impl + 4);
-            if (di && out.n < kMaxHolders) out.h[out.n++] = {di, 1};
+            if (di && !IsSoundCopy(di) && out.n < kMaxHolders) out.h[out.n++] = {di, 1};
         }
     }
 }
@@ -430,7 +431,9 @@ int AudioStopNewerThan(int back) {
         g_modStop = true;
         for (int i = 0; i < 32; ++i) {
             BYTE* ch = *reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * i);
-            if (!ch || !*reinterpret_cast<void**>(ch + 0x28) || g_chanStamp[i] < target) continue;
+            if (!ch || !*reinterpret_cast<void**>(ch + 0x28) || g_chanStamp[i] < target ||
+                IsSoundCopy(*reinterpret_cast<uintptr_t*>(ch + 4)))
+                continue;
             stop(ch, 0, 0);
             ++stopped;
         }
@@ -440,149 +443,243 @@ int AudioStopNewerThan(int back) {
     return stopped;
 }
 
-// ---- rollback (F12 / netplay): sounds through a rewind ---------------------------------
-// A rollback load keeps every sound playing. Sounds started after the target
-// save become "pending": their sound data lost the reference they hold when
-// memory was restored, so AudioKeepRestore gives it back. During
-// re-simulation, a play that matches what the live frame started on that
-// channel is skipped (it is already playing, from the right moment) and
-// confirms the sound; after re-simulation, pending sounds nobody confirmed
-// were mispredictions and are stopped.
-uintptr_t g_chanData[32];  // sound data of the latest start per channel
-bool g_pending[32];
-uintptr_t g_pendData[32];
-struct LivePlays {
-    unsigned frame;
-    int n;
-    int8_t ch[8];
-    uintptr_t data[8];
+// ---- rollback: sounds keep playing through a rewind -----------------------------------------
+// A rollback used to stop every sound started since the save and let the
+// re-run start it again: sounds of rewound frames restarted audibly. Now
+// ([savestate] audio_keep_newer) they play on:
+//
+// 1. Before the load, each channel playing such a sound is pointed at a
+//    private copy of the sound's RSoundData (and of the two small objects it
+//    points to): the originals are per-play objects in the restored heap and
+//    are gone after the load. The samples themselves are in banks loaded at
+//    the fight start, so the voice can play on. (Keeping the original
+//    pointers corrupted the heap when the sound ended.)
+// 2. A re-simulated play of the same samples takes the sound over: the channel
+//    gets the new RSoundData with the references and counters a normal start
+//    gives it. If the sound has already ended, the play is dropped.
+// 3. What the corrected frames never started is stopped (AudioRollbackDone).
+//
+// The copies are only in use between the load and AudioRollbackDone. "Same
+// sound" = same sample data and length, whatever the frame: an effect that
+// moves by a frame or two is not started again.
+constexpr uint32_t kSoundDataVt = 0x565270;  // RSoundData vtable RVA
+uintptr_t g_chanData[32];                    // sound data of the latest start per channel
+struct SoundKey {
+    uintptr_t samples;  // start of the sample data in its bank
+    uint32_t length;    // [data+0x24]
 };
-LivePlays g_live[32];  // by frame % 32
-unsigned g_statSkipped = 0, g_statStopped = 0, g_statComp = 0, g_statBad = 0;
-const uintptr_t kSoundDataVt = 0x565270;  // RSoundData vtable RVA
+struct PlayRec {
+    SoundKey key;
+    uintptr_t data;  // RSoundData (0 = this entry is free)
+    int idx;         // channel
+    int epoch;       // save period it started in (as g_chanStamp)
+    unsigned frame;
+};
+constexpr int kPlayRecs = 64;
+PlayRec g_plays[kPlayRecs];  // latest sound starts, live or re-simulated
+int g_playNext = 0;
+
+struct SoundCopy {
+    BYTE data[0x60], slice[2][0x40];
+};
+struct Orphan {
+    PlayRec rec;
+    int copy;    // g_copies index, or -1: had ended before the load
+    bool taken;  // a re-simulated play took it over
+};
+SoundCopy g_copies[32];
+Orphan g_orphans[kPlayRecs];
+int g_numOrphans = 0;
+unsigned g_unkeptLogs = 0;
+unsigned g_statTaken = 0, g_statDropped = 0, g_statStopped = 0, g_statNew = 0, g_statUnkept = 0;
+
+BYTE* Channel(int idx) {
+    BYTE* mgr = Manager();
+    return mgr ? *reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * idx) : nullptr;
+}
 
 bool ChannelPlaying(int idx) {
-    BYTE* mgr = Manager();
-    if (!mgr) return false;
-    BYTE* ch = *reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * idx);
+    BYTE* ch = Channel(idx);
     return ch && *reinterpret_cast<void**>(ch + 0x28);
 }
 
-// Re-simulated plays are recorded too: they are what the corrected timeline
-// started, so a later rollback over the same frame finds them and skips the
-// play instead of starting it again (music started first in a re-simulation
-// was replayed on every following rollback).
-void AudioRecordLivePlay(int idx, uintptr_t data) {
-    g_pending[idx] = false;  // a new start replaces whatever was pending on the channel
-    if (!RollbackActive() || RollbackFramePhase() != 1) return;
-    unsigned f = RollbackCurrentFrame();
-    LivePlays& lp = g_live[f % 32];
-    if (lp.frame != f) {
-        lp.frame = f;
-        lp.n = 0;
-    }
-    if (lp.n < 8) {
-        lp.ch[lp.n] = (int8_t)idx;
-        lp.data[lp.n++] = data;
-    }
+bool IsSoundCopy(uintptr_t p) {
+    return p >= reinterpret_cast<uintptr_t>(g_copies) && p < reinterpret_cast<uintptr_t>(g_copies + 32);
 }
 
-bool AudioResimSkip(int idx, uintptr_t data) {
-    if (!RollbackInResim() || !g_pending[idx] || g_pendData[idx] != data || g_chanData[idx] != data ||
-        !ChannelPlaying(idx))
+bool KeyOf(uintptr_t data, SoundKey* k) {
+    static uintptr_t vt = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kSoundDataVt;
+    __try {
+        if (*reinterpret_cast<uintptr_t*>(data) != vt) return false;
+        uintptr_t slice = *reinterpret_cast<uintptr_t*>(data + 0x10);
+        if (!slice) return false;
+        k->samples = *reinterpret_cast<uintptr_t*>(slice + 0x10);
+        k->length = *reinterpret_cast<uint32_t*>(data + 0x24);
+        return k->samples != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
-    unsigned f = RollbackCurrentFrame();
-    const LivePlays& lp = g_live[f % 32];
-    if (lp.frame != f) return false;
-    for (int i = 0; i < lp.n; ++i) {
-        if (lp.ch[i] == idx && lp.data[i] == data) {
-            g_pending[idx] = false;  // confirmed: the corrected run starts it too
-            ++g_statSkipped;
-            return true;
+    }
+}
+
+void RecordPlay(int idx, uintptr_t data) {
+    SoundKey k;
+    if (!RollbackActive() || !KeyOf(data, &k)) return;
+    g_plays[g_playNext++ % kPlayRecs] = {k, data, idx, g_epoch, RollbackCurrentFrame()};
+}
+
+// Audio lock held. Points the channel at a private copy of its sound data.
+bool MakeOrphanCopy(BYTE* ch, uintptr_t data, int n) {
+    SoundCopy& c = g_copies[n];
+    __try {
+        memcpy(c.data, reinterpret_cast<void*>(data), sizeof(c.data));
+        for (int i = 0; i < 2; ++i) {
+            uintptr_t s = *reinterpret_cast<uintptr_t*>(data + 0x0C + 4 * i);
+            if (!s) continue;
+            memcpy(c.slice[i], reinterpret_cast<void*>(s), sizeof(c.slice[i]));
+            *reinterpret_cast<LONG*>(c.slice[i] + 4) = 0x40000000;  // never deleted by the game
+            *reinterpret_cast<BYTE**>(c.data + 0x0C + 4 * i) = c.slice[i];
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-    return false;
+    *reinterpret_cast<LONG*>(c.data + 4) = 0x40000000;
+    BYTE* impl = *reinterpret_cast<BYTE**>(ch + 0x28);
+    *reinterpret_cast<BYTE**>(ch + 4) = c.data;
+    if (*reinterpret_cast<uintptr_t*>(ch + 8) == data + 0x0C) *reinterpret_cast<BYTE**>(ch + 8) = c.data + 0x0C;
+    *reinterpret_cast<BYTE**>(impl + 4) = c.data;
+    return true;
 }
 
-// A pending sound whose sound data was already playing on that channel at
-// the target save (the stage music: one sound data, stopped and started
-// again each round) kept its reference through the restore - the count at the
-// save includes that play. Giving it one more leaked a reference: the
-// track (up to 40 MB) was never freed and the next fight's music didn't fit.
-bool g_pendHadRef[32];
-unsigned g_statSameAtSave = 0;
-
+// Replaces AudioStopNewerThan for a rollback.
 int AudioRollbackLoad(int back) {
-    int target = g_epoch - back, kept = 0;
-    const SaveSet& s = g_saveSets[target % 16];
-    for (int i = 0; i < 32; ++i) {
-        g_pending[i] = false;
-        g_pendHadRef[i] = false;
-        if (!ChannelPlaying(i) || g_chanStamp[i] < target) continue;
-        g_pending[i] = true;
-        g_pendData[i] = g_chanData[i];
-        if (s.epoch == target)
-            for (int k = 0; k < s.n; ++k)
-                if (s.ch[k] == i && s.data[k] == g_pendData[i]) g_pendHadRef[i] = true;
-        ++kept;
+    int target = g_epoch - back;
+    AudioRollbackDone();  // (left over from an aborted replay)
+    CRITICAL_SECTION* lock = AudioLock();
+    if (lock) EnterCriticalSection(lock);
+    int copies = 0;
+    for (int k = 0; k < kPlayRecs; ++k) {
+        PlayRec& p = g_plays[(g_playNext + k) % kPlayRecs];  // oldest first
+        if (!p.data || p.epoch < target) continue;
+        BYTE* ch = Channel(p.idx);
+        BYTE* impl = ch ? *reinterpret_cast<BYTE**>(ch + 0x28) : nullptr;
+        bool playing = impl && *reinterpret_cast<uintptr_t*>(ch + 4) == p.data && g_chanData[p.idx] == p.data &&
+                       g_chanStamp[p.idx] == p.epoch;
+        int copy = -1;
+        if (playing) {
+            int why = copies == 32 ? 1 : *reinterpret_cast<uintptr_t*>(impl + 4) != p.data ? 2 : 3;
+            if (why < 3 || !MakeOrphanCopy(ch, p.data, copies)) {
+                if (DiagOn() || g_unkeptLogs++ < 6)
+                    Log("audio: sound on channel %d not kept through a rollback (%s), data %08X, voice object's %08X", p.idx,
+                        why == 1 ? "too many" : why == 2 ? "voice object has another" :
+                        "unreadable", (unsigned)p.data, *reinterpret_cast<uint32_t*>(impl + 4));
+                ++g_statUnkept;
+                p.data = 0;
+                continue;  // AudioStopNewerThan stops it
+            }
+            copy = copies++;
+        }
+        g_orphans[g_numOrphans++] = {p, copy, false};
+        p.data = 0;  // the corrected timeline has not started it (yet)
     }
-    g_epoch = target;
-    return kept;
+    if (lock) LeaveCriticalSection(lock);
+    return AudioStopNewerThan(back);  // the rest; leaves channels on a private copy alone
 }
 
-// A re-simulated play that is not skipped, on a channel that is still
-// playing: stop that sound first. Played over, its voice kept running with
-// no channel pointing at it and kept its sound data (fight music, up to 40 MB
-// of the 64 MB music heap) - the next fight's music no longer fit.
+// A re-simulated play: takes over the same sound if it was already started
+// before the rollback. True = handled, the game's start must not run (the
+// caller's reference on `data`, passed by value, is released here).
+bool AudioTakeOver(uintptr_t data) {
+    if (!g_numOrphans || !RollbackInResim()) return false;
+    SoundKey k;
+    if (!KeyOf(data, &k)) return false;
+    Orphan* best = nullptr;
+    unsigned f = RollbackCurrentFrame(), bestDist = ~0u;
+    for (int i = 0; i < g_numOrphans; ++i) {
+        Orphan& o = g_orphans[i];
+        if (o.taken || o.rec.key.samples != k.samples || o.rec.key.length != k.length) continue;
+        unsigned d = f > o.rec.frame ? f - o.rec.frame : o.rec.frame - f;
+        if (d < bestDist) best = &o, bestDist = d;
+    }
+    if (!best) {
+        ++g_statNew;
+        return false;
+    }
+    best->taken = true;
+    CRITICAL_SECTION* lock = AudioLock();
+    auto refLock = static_cast<CRITICAL_SECTION*>(GameRva(rva::kSoundDataLock));
+    auto instLock = static_cast<CRITICAL_SECTION*>(GameRva(rva::kSoundInstanceLock));
+    int idx = best->rec.idx;
+    LONG refs = -1;  // the by-value argument
+    if (lock) EnterCriticalSection(lock);
+    BYTE* ch = Channel(idx);
+    BYTE* copy = best->copy >= 0 ? g_copies[best->copy].data : nullptr;
+    if (copy && ch && *reinterpret_cast<BYTE**>(ch + 4) == copy) {
+        *reinterpret_cast<uintptr_t*>(ch + 4) = data;
+        ++refs;
+        if (*reinterpret_cast<BYTE**>(ch + 8) == copy + 0x0C) *reinterpret_cast<uintptr_t*>(ch + 8) = data + 0x0C;
+        BYTE* impl = *reinterpret_cast<BYTE**>(ch + 0x28);
+        if (impl && *reinterpret_cast<BYTE**>(impl + 4) == copy) {
+            *reinterpret_cast<uintptr_t*>(impl + 4) = data;
+            ++refs;
+        }
+        EnterCriticalSection(instLock);
+        // One play = one on each counter (start 0x2FDE70, end 0x2FEA10). Hit effects
+        // share one object between several plays, so add, never copy.
+        for (int off = 0x3C; off <= 0x40; off += 4) ++*reinterpret_cast<LONG*>(data + off);
+        LeaveCriticalSection(instLock);
+        g_chanStamp[idx] = g_epoch;
+        g_chanData[idx] = data;
+        ++g_statTaken;
+    } else {
+        ++g_statDropped;  // it has ended: heard already
+    }
+    EnterCriticalSection(refLock);
+    LONG left = *reinterpret_cast<LONG*>(data + 4) += refs;
+    LeaveCriticalSection(refLock);
+    if (lock) LeaveCriticalSection(lock);
+    g_plays[g_playNext++ % kPlayRecs] = {k, data, idx, g_epoch, f};
+    if (left == 0) {  // (the caller still holds one, so this should not happen)
+        using DelFn = void(__fastcall*)(void* self, void* edx, int flags);
+        (*reinterpret_cast<DelFn**>(data))[0](reinterpret_cast<void*>(data), nullptr, 1);
+    }
+    return true;
+}
+
+// A re-simulated play on a channel that is still playing: stop that sound
+// first. Played over, its voice kept running with no channel pointing at it
+// and kept its sound data (fight music, up to 40 MB of the 64 MB music heap).
 unsigned g_statResimReplaced = 0;
 void AudioClearChannelForResim(int idx) {
     if (!RollbackInResim() || !ChannelPlaying(idx)) return;
-    BYTE* mgr = Manager();
     auto stop = reinterpret_cast<ChannelStopFn>(GameRva(rva::kAudioChannelStop));
     g_modStop = true;
-    stop(*reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * idx), 0, 0);
+    stop(Channel(idx), 0, 0);
     g_modStop = false;
-    g_pending[idx] = false;
     ++g_statResimReplaced;
 }
 
+// After the re-run: stops the kept sounds nothing took over. No channel uses a
+// private copy after this.
 int AudioRollbackDone() {
-    BYTE* mgr = Manager();
-    if (!mgr) return 0;
+    if (!g_numOrphans) return 0;
     auto stop = reinterpret_cast<ChannelStopFn>(GameRva(rva::kAudioChannelStop));
     int stopped = 0;
     g_modStop = true;
-    for (int i = 0; i < 32; ++i) {
-        if (!g_pending[i]) continue;
-        g_pending[i] = false;
-        if (!ChannelPlaying(i) || g_chanData[i] != g_pendData[i]) continue;
-        stop(*reinterpret_cast<BYTE**>(mgr + 0x08 + 4 * i), 0, 0);
+    for (int i = 0; i < g_numOrphans; ++i) {
+        const Orphan& o = g_orphans[i];
+        BYTE* ch = Channel(o.rec.idx);
+        if (o.copy < 0 || !ch || *reinterpret_cast<BYTE**>(ch + 4) != g_copies[o.copy].data) continue;
+        stop(ch, 0, 0);
         ++stopped;
     }
     g_modStop = false;
+    g_numOrphans = 0;
     g_statStopped += stopped;
     return stopped;
 }
 
 int AudioKeepRestore() {
     for (int i = 0; i < g_numKept; ++i) memcpy(g_kept[i].p, g_kept[i].save, g_kept[i].n);
-    // Give pending sounds' data back the reference the restore removed - only
-    // if the object is still sound data in the restored memory.
-    static uintptr_t vt = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kSoundDataVt;
-    for (int i = 0; i < 32; ++i) {
-        if (!g_pending[i] || !g_pendData[i]) continue;
-        if (g_pendHadRef[i]) {
-            ++g_statSameAtSave;
-            continue;
-        }
-        if (*reinterpret_cast<uintptr_t*>(g_pendData[i]) == vt) {
-            ++*reinterpret_cast<LONG*>(g_pendData[i] + 4);
-            ++g_statComp;
-        } else {
-            g_pending[i] = false;  // not sound data any more: leave its count alone
-            ++g_statBad;
-        }
-    }
     return g_numKept;
 }
 
@@ -641,16 +738,11 @@ void AudioProbeReport(const char* what) {
             g_statRestartedAtSave);
         g_statRestartedAtSave = 0;
     }
-    if (g_statSkipped || g_statStopped || g_statComp || g_statBad) {
-        Log("audio through rollbacks: %u re-simulated plays skipped (already playing), %u mispredicted sounds stopped, "
-            "%u references given back after a restore, %u kept sounds whose data was gone",
-            g_statSkipped, g_statStopped, g_statComp, g_statBad);
-        g_statSkipped = g_statStopped = g_statComp = g_statBad = 0;
-    }
-    if (g_statSameAtSave) {
-        Log("audio through rollbacks: %u restarted sounds already playing at the target save (no reference given back)",
-            g_statSameAtSave);
-        g_statSameAtSave = 0;
+    if (g_statTaken || g_statDropped || g_statStopped || g_statNew || g_statUnkept) {
+        Log("audio through rollbacks: of the re-simulated sound starts, %u went on playing, %u had already been heard to "
+            "the end, %u were new; %u sounds stopped (never started in the corrected frames), %u not kept",
+            g_statTaken, g_statDropped, g_statNew, g_statStopped, g_statUnkept);
+        g_statTaken = g_statDropped = g_statStopped = g_statNew = g_statUnkept = 0;
     }
     if (g_statResimReplaced) {
         Log("audio through rollbacks: %u re-simulated plays on a channel still playing (old sound stopped first)",

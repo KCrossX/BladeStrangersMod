@@ -497,6 +497,7 @@ void __fastcall Hook_HeapFree(void* heap, int edx, void* p) {
     if (p) NoteForeign(heap, "free", 0, _ReturnAddress());
     NoteBigFree(heap, p);
     DevNoteFree(heap, p);
+    if (p && HeapId(heap) == 1) RollbackNoteDeviceFree(p);
     if (heap == g_mainHeap) RecordFree(p, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     g_heapFree(heap, edx, p);
 }

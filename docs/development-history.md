@@ -580,6 +580,95 @@ Steam P2P API). Built in steps, each tested by the user:
 - **Result:** 10 fights in a row, 0 desyncs, round 3's call on frame 7256 in
   both copies. `watch_round` back off.
 
+**2026-12-23 — unattended tests; sprite buffers out of the snapshot.**
+- **`tools\soak.ps1`** runs the two-copy test by itself: it starts both copies
+  with their own test settings (environment variable `BSMOD_INI`; `bsmod.ini`
+  is not touched), the mod (`[test] fights`, `autotest.cpp`) skips the movie,
+  plays the menu macro, confirms through the results, rematches and closes
+  after N fights. The script fails on a desync, crash, hang, missing fight or
+  low memory, and compares costs with `tools\soak-baseline.json`. `-Replay`
+  replays one recording with scripted rollbacks in one copy (~2 min),
+  `-Set section.key=value` A/Bs a setting. Logs in `test-runs\`. A copy commits
+  ~2.5 GB in a fight; the first run, started with Unity open, exhausted the
+  PC's memory, so the script now checks before and during a run.
+- **Sprite buffers left out** (`[rollback] sprite_pages_out`): about two thirds
+  of the pages a netplay save copied were the CPU side of the characters'
+  sprite pages, a drawing cache. Saves and loads skip them; every decode is
+  recorded per buffer, and a buffer that differs from what the restored state
+  expects is decoded again before the draw if no live decode came first.
+- The first automated runs found two bugs in it: the buffer's "freed" check
+  also matched small neighbouring blocks, so the table filled up and the
+  change turned itself off after a round; and a rollback to before a buffer
+  existed left pixels where the memory had held something else (possibly heap
+  bookkeeping). Ranges now remember the save they began after, and a load to
+  that save or earlier restores them whole from the shadow.
+- **Result**, same 3 seeded fights, average of both copies, 0 desyncs in both:
+
+  | | before | sprite buffers out |
+  |---|---|---|
+  | fps (fight average) | 56.5 | 58.4 |
+  | load | 5.7 ms | 3.1 ms |
+  | live save | 3.8 ms | 2.4 ms |
+  | rollback | 10.6 ms | 7.7 ms |
+  | netplay work per frame | 2.9 ms | 2.1 ms |
+  | frames over 16.7 ms of netplay work, per 10 s | 11.7 | 4.6 |
+  | stalls per 10 s | 117 | 109 |
+
+  Not comparable with the 2026-12-01 table (other programs were running then
+  or not; fps there is per 10 s, menus included). (Stalls: see the next entry.)
+
+**2026-12-23 — most stalls were self-made: rollbacks rewound the game's clock.**
+- Netplay fights ran at ~67 game frames a second, not 60 (the ~58 drawn fps hid
+  it), and replays with scripted rollbacks at ~100: both copies raced ahead,
+  hit the prediction limit and waited for each other.
+- **Cause:** the frame pacer object (`[0x5F36AC]`, a local of the startup
+  function, so inside the snapshot) holds the time of the last frame
+  (`+0x30`). A load put it back to the save's time, the next frame counted the
+  rewound time again, and the game's update loop (`0x2B2830`) ran that many
+  extra updates - on every rollback. Offline play has no loads, so it was
+  never affected.
+- **Fix:** loads keep the pacer's clock fields live (`kClockFields`,
+  savestate.cpp). In netplay fights the game also uses its own fixed step
+  (`[pacer+0xB9] = 0`, one update per drawn frame) and only the netplay driver
+  catches up late frames (`[pacing] net_clock`).
+- (First guess, wrong: the game rounding uneven frame times up. That code path
+  is not used; counting updates per frame showed the real one.)
+- **Result**, same 3 fights, average of both copies, 0 desyncs:
+
+  | | before | clock kept live |
+  |---|---|---|
+  | game frames per second (goal 60) | 66.7 | 57.5 |
+  | stalls per 600 frames | 109 | 18 (typically 12) |
+  | frames re-run per rollback | 5.4 | 4.5 |
+  | drawn fps | 58.4 | 59.2 |
+
+  What is left is about one simulated lag spike per 10 s (~12 stalls) plus
+  ~11 time-sync waits, together the missing 2.5 frames a second.
+
+**2026-12-23 — sounds play on through rollbacks** (`[savestate] audio_keep_newer`, now on).
+- A rollback used to stop every sound started since the save; the re-run started
+  it again, audibly. Now those sounds play on: their channels are pointed at
+  private copies of the sound data before the load (the originals are in the
+  restored heap - keeping them had corrupted it), a re-run start of the same
+  samples takes the running sound over, one already heard to the end is not
+  repeated, and what the corrected frames never start is stopped afterwards.
+  The idea (count each sound once) is from Angel.
+- Hit effects share one sound object between plays on several channels, so a
+  takeover adds one play to its counters instead of copying them.
+- **Voice lines could differ** between a frame and its re-run, and between the two
+  games: the private generator for variant picks was shared with drawing code. A
+  pick now follows from the fight frame, that frame's random draws and the pick's
+  number in the frame.
+- **Replay check** (identical inputs, so every re-run sound should be the same):
+  361 re-run starts played on, 11 already heard, 2 new, none stopped or restarted.
+- **Two copies**, 3 fights, 0 desyncs: of 2,180 re-run sound starts, 2,059 played
+  on, 16 had been heard, 105 were new; 49 mispredicted sounds were stopped. Speed
+  and stalls unchanged. A 3-fight replay with the leak report on: no voice bank
+  stays behind.
+- Test tool fix: between fights the autopilot could press confirm in the first
+  half second of character select and pick other characters; it now waits for the
+  macro there, and `soak.ps1` fails a replay whose characters differ.
+
 ---
 
 ## 4. What we learned about the engine
@@ -747,6 +836,8 @@ The savestate is dropped automatically when the battle ends.
 | `src/mod/netplay.*` | Netplay core: input exchange and prediction, simulated link / UDP, time sync, checksums, device read and queue handling |
 | `src/mod/locktrack.*` | Locks held by other threads (kept live by loads) |
 | `src/mod/macro.*` | Menu macro: record (Home) and replay (End) the trip into a fight |
+| `src/mod/autotest.*` | Unattended test runs: menus, rematches, closing after N fights |
+| `tools/soak.ps1` | Runs the two-copy test (or a one-copy replay check) by itself, checks both logs, compares with the baseline |
 | `src/mod/overlay.*`, `version.h` | Title label, in-fight stats strip, build check warning |
 | `src/mod/window.*` | Remembers the window's position and size |
 | `src/mod/hudprobe.*` | Diagnosis: HUD calls per kind of netplay frame |
@@ -773,15 +864,15 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
 
 ## 9. Known limitations
 
-- **Netplay frame rate** (two-copy baseline 2026-12-01, ~200 ms round trip
-  with jitter, loss and spikes): median ~49 fps, lowest ~40. About 22% of
-  frames stall (waiting for the other side, 7-frame prediction limit); a
-  rollback costs ~15 ms on average (load ~8 ms, then ~1.2 ms per re-run
-  frame) and a live save ~5.4 ms every second frame.
+- **Netplay frame rate** (unattended two-copy test 2026-12-23, ~200 ms round
+  trip with jitter, loss and spikes): ~59 drawn fps, the fight itself at
+  57.5 of 60 frames a second (stalls ~2-3%, mostly during lag spikes, and
+  time-sync waits); a rollback costs ~7.3 ms on average (load ~2.9 ms) and a live save ~2.4 ms every
+  second frame.
 - Shadow memory for snapshots is ~1.2 GB of address space, and the first save
   of a fight takes ~0.3 s.
-- Audio: a load stops sounds started after the loaded save (correct for F2);
-  under rollback, sounds started in the rewound frames restart.
+- Audio: an F2 load stops sounds started after the loaded save. A sound that a
+  rollback cancels is cut off; one the corrected frames start late plays late.
 - GPU contents are not restored under rollback (no visible effect). For
   F1/F2: render-to-texture (FBO) contents, compressed/3D textures and mip
   levels other than 0 are not restored.
@@ -809,18 +900,18 @@ diagnosis: `[savestate] heap_check`, `[rollback] profile_resim`.
    (music, voice banks), sprite glitch, round-transition drift, diagnostics
    behind a switch, clean baseline. Plan (2026-12-01, with the Angel / Arcana
    Heart 3 research as a reference):
-   1. **Cheaper rollbacks:** break the ~8 ms load into its parts; keep out of
+   1. **Cheaper rollbacks** (partly done 2026-12-23: 7.3 ms on average): break the ~8 ms load into its parts; keep out of
       saves and loads the memory that does not affect the fight (drawing,
       audio, texture caches) - Angel copies only ~2.4 MB of listed state; try
       skipping drawing-only work in re-runs (checked with the replay test).
       Goal: typical rollback under ~5 ms, worst under ~10 ms.
-   2. **Steady 60 fps at 150-200 ms:** a larger prediction window (10-12
+   2. **Steady 60 fps at 150-200 ms** (2026-12-23: 57.5 of 60 game frames a second,
+      ~2-3% stalls): if wanted, a larger prediction window (10-12
       frames, bigger save ring) once rollbacks are cheap, input delay that
       follows the ping, time-sync tuning, a high-resolution waitable timer.
       Goal: no stalls outside spikes, no frame over 16.7 ms.
-   3. **Sounds through rollback:** keep sounds playing and skip their
-      repeated starts (Angel's per-sound counts) - needs the per-play sound
-      objects outside the restored memory. Afterimage slots after a rollback.
+   3. ~~Sounds through rollback~~ — done 2026-12-23. Left: afterimage slots after a
+      rollback.
    4. **Steam P2P:** private tagged channels, a version byte per message,
       compact variable-length fields, a 500 ms ping that also detects the mod;
       tell the player when a desync happens.

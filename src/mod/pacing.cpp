@@ -8,6 +8,7 @@
 #include "fightprof.h"
 #include "hooks.h"
 #include "log.h"
+#include "netplay.h"
 #include "rva.h"
 
 namespace mod {
@@ -85,12 +86,58 @@ int* PacerMode() {
 // so any frame whose work took over 16.7 ms re-anchored and then waited a
 // full extra period - 20 ms of work became a 37 ms frame. Netplay rollback
 // frames hit this constantly: 44-53 fps.)
+// One clock for netplay fights ([pacing] net_clock). The game turns the measured
+// frame time into updates (appUpdate accumulator) while the netplay driver adds
+// catch-up frames for the same lateness. With the clock on, the game's own fixed
+// step ([pacer+0xB9] = 0: every frame counts as one) is used, and only the driver
+// catches up, one frame per whole missed 1/60 s of this schedule.
+bool g_netClock = true;
+bool NetClock() { return g_netClock && g_applied == 1 && NetplaySessionActive(); }
+
+// Updates per drawn frame in netplay fights, logged every 600 drawn frames.
+unsigned g_updThis = 0, g_updHist[4], g_updPresents = 0;
+double g_updAsked = 0;
+LONGLONG g_updStart = 0;
+
+// Called once per frame callback (before its updates).
+void CountUpdates() {
+    if (!NetplaySessionActive()) {
+        g_updPresents = g_updThis = 0;
+        return;
+    }
+    BYTE* p = *static_cast<BYTE**>(GameRva(rva::kPacerGlobal));
+    if (g_updPresents == 0) {
+        memset(g_updHist, 0, sizeof(g_updHist));
+        g_updAsked = 0;
+        g_updStart = Now();
+    } else {
+        ++g_updHist[g_updThis > 3 ? 3 : g_updThis];
+        g_updAsked += *reinterpret_cast<float*>(p + 0x44);
+    }
+    g_updThis = 0;
+    if (g_updPresents++ == 600) {
+        double s = double(Now() - g_updStart) / double(g_freq.QuadPart);
+        Log("pacing: 600 frame callbacks in %.2f s; game time asked for %.0f updates; callbacks with 0 / 1 / 2 / 3+ "
+            "updates: %u / %u / %u / %u | speed %.3f, left over %.3f, last step %.3f, flags B8 %d B9 %d, target %d",
+            s, g_updAsked, g_updHist[0], g_updHist[1], g_updHist[2], g_updHist[3], *reinterpret_cast<float*>(p + 0x3C),
+            *reinterpret_cast<float*>(p + 0x4C), *reinterpret_cast<float*>(p + 0x44), p[0xB8], p[0xB9],
+            *reinterpret_cast<int*>(p + 0x60));
+        g_updPresents = 0;
+    }
+}
+
 void PreciseWait() {
+    CountUpdates();
+    static bool s_fixed = false;
+    if (NetClock() != s_fixed || s_fixed) {
+        s_fixed = NetClock();
+        (*static_cast<BYTE**>(GameRva(rva::kPacerGlobal)))[0xB9] = s_fixed ? 0 : 1;
+    }
     LONGLONG now = Now();
     if (g_next == 0) g_next = now;
     g_next += g_period;
     if (now >= g_next) {
-        if (now - g_next > g_period) g_next = now;  // more than a frame behind: stop catching up
+        if (now - g_next > g_period * (NetClock() ? 4 : 1)) g_next = now;  // more than a frame behind: stop catching up
         return;
     }
     LONGLONG coarse = g_freq.QuadPart / 500;  // 2 ms
@@ -202,6 +249,7 @@ void PacingInstall(const wchar_t* iniPath) {
     g_period = g_freq.QuadPart / 60;
     g_mode = GetPrivateProfileIntW(L"pacing", L"mode", 0, iniPath);
     if (g_mode < 0 || g_mode > 2) g_mode = 0;
+    g_netClock = GetPrivateProfileIntW(L"pacing", L"net_clock", 1, iniPath) != 0;
     HookGame(rva::kSleepWrapper, &Hook_Sleep, &g_sleep, "sleep wrapper (frame pacing)");
 }
 
@@ -261,6 +309,9 @@ bool PacingFrameBehind() {
     if (g_applied != 1 || g_next == 0) return false;
     return Now() >= g_next + g_period;
 }
+
+bool PacingNetClock() { return NetClock(); }
+void PacingNoteUpdate() { ++g_updThis; }
 
 void PacingConsumeFrame() {
     if (g_applied == 1 && g_next != 0) g_next += g_period;
