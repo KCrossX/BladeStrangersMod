@@ -28,14 +28,29 @@ $mhSources = @('src\buffer.c', 'src\hook.c', 'src\trampoline.c', 'src\hde\hde32.
 $mhBuild = "cl /nologo /c /W3 /MT $opt /Fo`"$mhObj\\`" /Fd`"$mhObj\\`" $($mhSources -join ' ') && " +
            "lib /nologo /OUT:`"$out\minhook.lib`" `"$mhObj\*.obj`""
 
-$cl = "cl /nologo /std:c++17 /W4 /EHsc /MT $opt /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE " +
-      "/I`"$mh\include`" /Fo`"$out\\`" /Fd`"$out\\`" /LD $($sources -join ' ') " +
+# GekkoNet (vendored at third_party\gekkonet) as a static lib: C++20 and ~30 s,
+# so only when one of its files is newer than the lib.
+$gk = Join-Path $root 'third_party\gekkonet'
+$gkObj = Join-Path $out 'gekkonet'
+$gkLib = Join-Path $out $(if ($Debug) { 'gekkonet_d.lib' } else { 'gekkonet.lib' })
+$gkBuild = 'cd .'
+$newest = (Get-ChildItem $gk -Recurse -File -Include *.h, *.cpp | Measure-Object LastWriteTime -Maximum).Maximum
+if (-not (Test-Path $gkLib) -or (Get-Item $gkLib).LastWriteTime -lt $newest) {
+    New-Item -ItemType Directory -Force $gkObj | Out-Null
+    $gkSources = Get-ChildItem (Join-Path $gk 'src\*.cpp') | ForEach-Object { "`"$($_.FullName)`"" }
+    $gkBuild = "cl /nologo /MP4 /c /std:c++20 /W2 /EHsc /MT $opt /D_CRT_SECURE_NO_WARNINGS /DGEKKONET_STATIC /DGEKKONET_NO_ASIO " +
+               "/I`"$gk\include`" /I`"$gk\include\private`" /I`"$gk\thirdparty`" /Fo`"$gkObj\\`" /Fd`"$gkObj\\`" $($gkSources -join ' ') && " +
+               "lib /nologo /OUT:`"$gkLib`" `"$gkObj\*.obj`""
+}
+
+$cl = "cl /nologo /MP4 /std:c++17 /W4 /EHsc /MT $opt /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE /DGEKKONET_STATIC /DGEKKONET_NO_ASIO " +
+      "/I`"$mh\include`" /I`"$gk\include`" /Fo`"$out\\`" /Fd`"$out\\`" /LD $($sources -join ' ') " +
       "/link /DEF:`"$root\src\proxy\winmm.def`" /OUT:`"$out\winmm.dll`" /PDB:`"$out\winmm.pdb`" /IMPLIB:`"$out\winmm.lib`" /DEBUG /INCREMENTAL:NO /MAP:`"$out\winmm.map`" " +
-      "`"$out\minhook.lib`" kernel32.lib user32.lib gdi32.lib opengl32.lib ws2_32.lib"
+      "`"$out\minhook.lib`" `"$gkLib`" kernel32.lib user32.lib gdi32.lib opengl32.lib ws2_32.lib"
 
 $env:PATH = "$(Split-Path $vswhere);$env:PATH"   # vcvarsall calls vswhere itself
 $ErrorActionPreference = 'Continue'              # cl writes diagnostics to stderr
-cmd /c "`"$vcvars`" x86 >nul 2>&1 && $mhBuild 2>&1 && $cl 2>&1"
+cmd /c "`"$vcvars`" x86 >nul 2>&1 && $mhBuild 2>&1 && $gkBuild 2>&1 && $cl 2>&1"
 $code = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($code -ne 0) { throw "Build failed ($code)" }

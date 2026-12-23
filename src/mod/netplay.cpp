@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "battle.h"
 #include "determinism.h"
+#include "gekkonet.h"
 #include "hooks.h"
 #include "log.h"
 #include "pacing.h"
@@ -32,6 +34,7 @@ constexpr int kStateBytes = 0x34;
 
 // ---- settings --------------------------------------------------------------------------------
 int g_mode = 0;          // 0 off, 1 simulated opponent, 2 UDP (two game copies / direct IP)
+bool g_gk = false;       // [netplay] engine=1: GekkoNet decides (mode 2 only), see "GekkoNet" below
 int g_side = 1;          // [netplay] side: the player this copy controls (1 = P1, 2 = P2)
 int g_localSource = 0;   // [netplay] local_input: 0 this PC's controller, 1 echo the remote player's input
 int g_localPort = 7000;  // [netplay] port
@@ -47,6 +50,7 @@ bool g_udpSim = false;   // [netplay] udp_sim: mode 2 also delays/drops arriving
 int g_spikeMs = 0;       // [netplay] sim_spike_ms: extra latency during a spike (0 = no spikes)
 int g_spikeEveryS = 10;  // [netplay] sim_spike_every_s: one spike this often
 int g_spikeLenMs = 500;  // [netplay] sim_spike_length_ms: how long each spike lasts
+bool g_spikeRandom = false;  // [netplay] sim_spike_random: irregular spikes (see SpikeExtra)
 unsigned g_spikePackets = 0;  // packets that got the spike's extra latency
 int g_remoteSource = 0;  // simulated opponent's input: 0 echo of P1, 1 P2's controller
 int g_echoFrames = 30;   // echo: P2 repeats P1's input from this many frames ago
@@ -103,7 +107,7 @@ double NowMs() {
 // Two directions (0: us -> peer, 1: peer -> us). Each packet is delivered
 // after latency + random jitter (so packets can arrive out of order), or lost.
 constexpr int kLinkSlots = 512;
-constexpr int kMaxPacket = 16 + kMaxSend * (1 + kStateBytes);
+constexpr int kMaxPacket = 1400;  // our input packets: up to 16 + kMaxSend * (1 + kStateBytes); GekkoNet's: ~1050
 struct LinkPacket {
     bool used;
     double at;
@@ -113,6 +117,23 @@ struct LinkPacket {
 LinkPacket g_link[2][kLinkSlots];
 unsigned g_sent = 0, g_lost = 0;
 
+// Extra latency now, 0 outside spikes. Regular: sim_spike_ms for
+// sim_spike_length_ms out of every sim_spike_every_s. Irregular: on average that
+// often (half to one and a half times the interval), each spike 50-150 % of
+// the length and of the extra latency - a steady line that wobbles now and then.
+double SpikeExtra(double now) {
+    if (g_spikeMs <= 0 || g_spikeEveryS <= 0) return 0;
+    if (!g_spikeRandom) return fmod(now, g_spikeEveryS * 1000.0) < g_spikeLenMs ? g_spikeMs : 0;
+    static double s_start = 0, s_end = 0, s_ms = 0;
+    if (now >= s_end) {
+        auto part = [] { return 0.5 + (Rand() % 1001) / 1000.0; };  // 0.5 .. 1.5
+        s_start = (s_end > 0 ? now : now + 2000.0) + g_spikeEveryS * 1000.0 * part();
+        s_end = s_start + g_spikeLenMs * part();
+        s_ms = g_spikeMs * part();
+    }
+    return now >= s_start ? s_ms : 0;
+}
+
 void LinkSend(int dir, const uint8_t* data, int len) {
     if (g_mode != 2) ++g_sent;  // UDP counts its sends in Send(); here it only delays arrivals
     if ((int)(Rand() % 100) < g_lossPct) {
@@ -120,13 +141,8 @@ void LinkSend(int dir, const uint8_t* data, int len) {
         return;
     }
     double now = NowMs();
-    double extra = 0;
-    // Spikes: for sim_spike_length_ms out of every sim_spike_every_s seconds,
-    // packets get sim_spike_ms more latency (a congested or wobbly connection).
-    if (g_spikeMs > 0 && g_spikeEveryS > 0 && fmod(now, g_spikeEveryS * 1000.0) < g_spikeLenMs) {
-        extra = g_spikeMs;
-        ++g_spikePackets;
-    }
+    double extra = SpikeExtra(now);
+    if (extra > 0) ++g_spikePackets;
     for (LinkPacket& p : g_link[dir]) {
         if (p.used) continue;
         p.used = true;
@@ -194,7 +210,8 @@ void Send(const uint8_t* data, int len) {
         return;
     }
     if (g_sock == INVALID_SOCKET) return;
-    uint8_t buf[2048];
+    uint8_t buf[1 + kMaxPacket];
+    if (len > kMaxPacket) return;
     buf[0] = (uint8_t)g_fightId;
     memcpy(buf + 1, data, len);
     ++g_sent;
@@ -209,6 +226,7 @@ int Recv(uint8_t* out) {
     for (;;) {
         int n = recv(g_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
         if (n <= 1) break;  // nothing waiting (or an error such as "port unreachable")
+        if (n - 1 > kMaxPacket) continue;  // not one of ours
         if (buf[0] != (uint8_t)g_fightId) {
             ++g_udpDropped;
             continue;
@@ -220,7 +238,7 @@ int Recv(uint8_t* out) {
         // udp_sim: arriving packets wait in the simulated link (latency,
         // jitter, loss, spikes) before the netplay code sees them. Each game
         // delays what it receives, so the round trip is twice sim_latency_ms.
-        if (n - 1 <= kMaxPacket) LinkSend(1, buf + 1, n - 1);
+        LinkSend(1, buf + 1, n - 1);
     }
     return g_udpSim ? LinkRecv(1, out) : 0;
 }
@@ -233,7 +251,8 @@ int Recv(uint8_t* out) {
 // 2 ping, 3 pong: u8 type, f64 send time
 // 5 checksum: u8 type, i32 frame, u32 value (see NetplayNoteChecksum)
 // 6 time sync: u8 type, i32 frame advantage x100 (see NetplayShouldWait)
-enum : uint8_t { kPktInput = 1, kPktPing = 2, kPktPong = 3, kPktChecksum = 5, kPktTimeSync = 6 };
+// 7 GekkoNet: u8 type, then a packet of GekkoNet's own (engine=1; it replaces 1 and 6)
+enum : uint8_t { kPktInput = 1, kPktPing = 2, kPktPong = 3, kPktChecksum = 5, kPktTimeSync = 6, kPktGekko = 7 };
 
 int WriteInputs(uint8_t* p, const In* ring, int from, int top, int ack) {
     if (from < 0) from = 0;
@@ -944,6 +963,229 @@ In ScriptedLocalInput(int f) {
     return g_held;
 }
 
+// Pings, time sync and checksums (both engines). false = another packet type.
+bool HandleOwnPacket(uint8_t* pkt, int len) {
+    if (pkt[0] == kPktPing && g_mode == 2 && len >= 9) {
+        pkt[0] = kPktPong;
+        Send(pkt, 9);
+        return true;
+    }
+    if (pkt[0] == kPktPong && len >= 9) {
+        double t0;
+        memcpy(&t0, pkt + 1, 8);
+        g_ping = (float)(NowMs() - t0);
+        return true;
+    }
+    if (pkt[0] == kPktTimeSync && len >= 5) {
+        int v;
+        memcpy(&v, pkt + 1, 4);
+        g_remoteAdv = (float)v / 100.f;
+        g_haveRemoteAdv = true;
+        return true;
+    }
+    if (pkt[0] == kPktChecksum && len >= 9) {
+        int f;
+        uint32_t v;
+        memcpy(&f, pkt + 1, 4);
+        memcpy(&v, pkt + 5, 4);
+        if (f >= 0 && g_session) {
+            Ck& c = CkFor(f);
+            c.theirs = v;
+            if (len >= 13) memcpy(&c.inTheirs, pkt + 9, 4);
+            if (len >= 17) memcpy(&c.chTheirs, pkt + 13, 4);
+            c.haveTheirs = true;
+            CkCompare(c);
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---- GekkoNet (engine=1) ------------------------------------------------------------------------
+// GekkoNet (third_party\gekkonet) takes over the input exchange, prediction,
+// stalls, time sync and the disconnect timeout. Everything below that stays:
+// it asks for "load frame L, run L+1..n-1 again, run n", which GkPoll turns into
+// the answers the rollback driver already asks for (first wrong frame, may
+// frame n run). The driver keeps choosing which frames it really saves, so
+// GekkoNet's save requests only collect checksums. One session per fight;
+// frame numbers are the fight's. Its packets travel as type 7 over our link,
+// next to our pings and checksums.
+GekkoSession* g_gkS = nullptr;
+int g_gkMe = 0;             // our player handle (0 = P1, 1 = P2)
+bool g_gkAdvance = false;   // the last update asked for the live frame
+bool g_gkWait = false;      // time sync: this presented frame is skipped
+bool g_gkLost = false;      // GekkoNet dropped the other game
+int g_gkInputFor = -1;      // frame our last input was handed over for
+unsigned g_gkDesyncs = 0;   // reported by GekkoNet's own check
+struct GkCk {
+    int frame;
+    unsigned* value;  // where GekkoNet wants the frame's checksum
+};
+GkCk g_gkCk[kCk];
+GekkoNetResult* g_gkIn[256];
+
+void GkSend(GekkoNetAddress*, const char* data, int length) {
+    uint8_t pkt[kMaxPacket];
+    if (length <= 0 || length + 1 > kMaxPacket) {
+        Log("netplay: GekkoNet packet of %d bytes not sent (too long)", length);
+        return;
+    }
+    pkt[0] = kPktGekko;
+    memcpy(pkt + 1, data, length);
+    Send(pkt, length + 1);
+}
+
+GekkoNetResult** GkReceive(int* length) {
+    *length = 0;
+    uint8_t pkt[kMaxPacket];
+    int len;
+    while (*length < 256 && (len = Recv(pkt)) > 0) {
+        if (pkt[0] != kPktGekko) {
+            HandleOwnPacket(pkt, len);
+            continue;
+        }
+        if (len < 2) continue;
+        auto r = static_cast<GekkoNetResult*>(malloc(sizeof(GekkoNetResult)));
+        void* addr = malloc(1);
+        void* data = malloc(len - 1);
+        if (!r || !addr || !data) {
+            free(r), free(addr), free(data);
+            break;
+        }
+        *static_cast<char*>(addr) = 'P';  // one peer: the address says nothing
+        memcpy(data, pkt + 1, len - 1);
+        r->addr = {addr, 1};
+        r->data = data;
+        r->data_len = (unsigned)(len - 1);
+        g_gkIn[(*length)++] = r;
+    }
+    return g_gkIn;
+}
+
+void GkFree(void* p) { free(p); }
+GekkoNetAdapter g_gkAdapter = {GkSend, GkReceive, GkFree};
+
+void GkLog(GekkoLogLevel level, const char* message) {
+    static unsigned s_n = 0;
+    if (level == GekkoLogError || s_n++ < 200)
+        Log("GekkoNet %s: %s", level == GekkoLogError ? "ERROR" : level == GekkoLogWarning ? "warning" : "info", message);
+}
+
+void GkClose() {
+    if (g_gkS) gekko_destroy(&g_gkS);
+    g_gkS = nullptr;
+}
+
+bool GkOpen() {
+    GkClose();
+    g_gkAdvance = g_gkWait = g_gkLost = false;
+    g_gkInputFor = -1;
+    g_gkDesyncs = 0;
+    for (GkCk& c : g_gkCk) c = {-1, nullptr};
+    gekko_set_log_callback(GkLog);
+    if (!gekko_create(&g_gkS, GekkoGameSession)) return false;
+    GekkoConfig c = {};
+    c.num_players = 2;
+    c.max_input_prediction_window = kMaxAhead;
+    c.input_size = kStateBytes;
+    c.state_size = 4;  // unused: the states are in our own ring
+    c.desync_detection = true;
+    gekko_start(g_gkS, &c);
+    gekko_net_adapter_set(g_gkS, &g_gkAdapter);
+    char peer = 'P';
+    GekkoNetAddress addr = {&peer, 1};
+    g_gkMe = g_side - 1;
+    for (int i = 0; i < 2; ++i) {  // handles in player order on both sides
+        int h = i == g_gkMe ? gekko_add_actor(g_gkS, GekkoLocalPlayer, nullptr)
+                            : gekko_add_actor(g_gkS, GekkoRemotePlayer, &addr);
+        if (h != i) return false;
+    }
+    gekko_set_local_delay(g_gkS, g_gkMe, (unsigned char)g_delay);
+    gekko_set_input_prediction_window(g_gkS, 0);  // the fight's first frames: see kConfirmedOnlyFrames
+    gekko_set_disconnect_timeout(g_gkS, 10000);
+    return true;
+}
+
+void GkSessionEvents() {
+    int count = 0;
+    GekkoSessionEvent** ev = gekko_session_events(g_gkS, &count);
+    for (int i = 0; i < count; ++i) {
+        if (ev[i]->type == GekkoSessionStarted) {
+            g_peerJoined = true;
+            Log("netplay: GekkoNet session started (the other game is in this fight too)");
+        } else if (ev[i]->type == GekkoPlayerDisconnected) {
+            g_gkLost = true;
+        } else if (ev[i]->type == GekkoDesyncDetected && g_gkDesyncs++ < 5) {
+            Log("netplay: GekkoNet reports a desync at frame %d - checksum here %08X, other side %08X",
+                ev[i]->data.desynced.frame, ev[i]->data.desynced.local_checksum, ev[i]->data.desynced.remote_checksum);
+        }
+    }
+}
+
+In LocalInputFor(int f) {
+    if (g_localSource == 1) {  // no second controller needed: repeat the other player
+        int src = f - g_echoFrames;
+        return (src >= 0 && src <= g_remoteTop) ? g_remote[src % kRingIn] : In{};
+    }
+    if (g_localSource == 2 || g_localSource == 3) return ScriptedLocalInput(f);
+    return g_localState;
+}
+
+void PumpInputs(void* const* inputs, int numInputs);
+constexpr int kConfirmedOnlyFrames = 16;  // see NetplayCanAdvance
+
+// NetplayPoll with GekkoNet: frame n is the next one to run. Returns the first
+// frame to run again, or -1.
+int GkPoll(unsigned n) {
+    void* inputs[16];
+    PumpInputs(inputs, BattleFrameInputs(inputs, 16));
+    g_gkAdvance = g_gkWait = false;
+    if (n == (unsigned)kConfirmedOnlyFrames) gekko_set_input_prediction_window(g_gkS, kMaxAhead);
+    // Time sync comes first: an update commits us to running the live frame.
+    g_lastLocalAdv = gekko_frames_ahead(g_gkS);
+    g_remoteAdv = -g_lastLocalAdv;
+    if (g_lastLocalAdv >= 1.f && n - g_lastSyncWait >= kSyncEvery) {
+        g_lastSyncWait = n;
+        ++g_syncWaits;
+        ++g_totalSyncWaits;
+        g_gkWait = true;
+        gekko_network_poll(g_gkS);
+        GkSessionEvents();
+        return -1;
+    }
+    if (g_gkInputFor != (int)n) {  // a stalled frame asks again: its input is already in
+        g_gkInputFor = (int)n;
+        In mine = LocalInputFor((int)n + g_delay);
+        gekko_add_local_input(g_gkS, g_gkMe, mine.s);
+    }
+    int count = 0, redo = -1;
+    GekkoGameEvent** ev = gekko_update_session(g_gkS, &count);
+    for (int i = 0; i < count; ++i) {
+        const GekkoGameEvent& e = *ev[i];
+        if (e.type == GekkoLoadEvent) {
+            int first = e.data.load.frame + 1;
+            if (redo < 0 || first < redo) redo = first;
+        } else if (e.type == GekkoAdvanceEvent) {
+            int f = e.data.adv.frame;
+            memcpy(g_local[f % kRingIn].s, e.data.adv.inputs + g_gkMe * kStateBytes, kStateBytes);
+            memcpy(g_remote[f % kRingIn].s, e.data.adv.inputs + (1 - g_gkMe) * kStateBytes, kStateBytes);
+            if (f > g_localTop) g_localTop = f;
+            if (!e.data.adv.rolling_back) {
+                if (f != (int)n) Log("netplay: GekkoNet runs frame %d, the fight is at %u", f, n);
+                g_gkAdvance = true;
+            }
+        } else if (e.type == GekkoSaveEvent) {
+            *e.data.save.state_len = 1;
+            e.data.save.state[0] = 0;
+            *e.data.save.checksum = 0;
+            if (e.data.save.frame >= 0) g_gkCk[e.data.save.frame % kCk] = {e.data.save.frame, e.data.save.checksum};
+        }
+    }
+    g_remoteTop = gekko_confirmed_frame(g_gkS);
+    GkSessionEvents();
+    return redo;
+}
+
 }  // namespace
 
 void NetplayInstall(const wchar_t* ini) {
@@ -959,10 +1201,12 @@ void NetplayInstall(const wchar_t* ini) {
     g_spikeMs = GetPrivateProfileIntW(L"netplay", L"sim_spike_ms", 0, ini);
     g_spikeEveryS = GetPrivateProfileIntW(L"netplay", L"sim_spike_every_s", 10, ini);
     g_spikeLenMs = GetPrivateProfileIntW(L"netplay", L"sim_spike_length_ms", 500, ini);
+    g_spikeRandom = GetPrivateProfileIntW(L"netplay", L"sim_spike_random", 0, ini) != 0;
     g_remoteSource = GetPrivateProfileIntW(L"netplay", L"sim_opponent", 0, ini);
     g_echoFrames = GetPrivateProfileIntW(L"netplay", L"sim_echo_frames", 30, ini);
     g_padCheck = GetPrivateProfileIntW(L"netplay", L"pad_check", 1, ini) != 0;
     g_side = GetPrivateProfileIntW(L"netplay", L"side", 1, ini) == 2 ? 2 : 1;
+    g_gk = g_mode == 2 && GetPrivateProfileIntW(L"netplay", L"engine", 0, ini) == 1;
     g_localSource = GetPrivateProfileIntW(L"netplay", L"local_input", 0, ini);
     g_localPort = GetPrivateProfileIntW(L"netplay", L"port", 7000, ini);
     {
@@ -1040,13 +1284,15 @@ void NetplayInstall(const wchar_t* ini) {
                                  : "from this PC's controller",
             g_localPort,
             g_remoteHost, g_remotePort, g_delay);
+        Log("netplay: engine %s", g_gk ? "GekkoNet" : "built-in");
         if (g_udpSim)
             Log("netplay: udp_sim on - arriving packets wait %d ms + jitter up to %d ms (round trip ~%d ms with the "
                 "other side's), %d%% dropped; spikes %s",
                 g_latencyMs, g_jitterMs, 2 * g_latencyMs, g_lossPct,
                 g_spikeMs > 0 ? "on" : "off");
         if (g_udpSim && g_spikeMs > 0)
-            Log("netplay: spikes - +%d ms for %d ms every %d s", g_spikeMs, g_spikeLenMs, g_spikeEveryS);
+            Log("netplay: spikes - +%d ms for %d ms every %d s%s", g_spikeMs, g_spikeLenMs, g_spikeEveryS,
+                g_spikeRandom ? " on average, each different" : "");
     }
 }
 
@@ -1080,6 +1326,16 @@ void NetplayOnFrame() {
     if (g_mode == 0 || g_session) return;
     Seed();  // also modes 1 and 3: a recording and its playback must build the battle from the same state
     if (g_mode != 2) return;
+    if (g_gk) {  // after a fight: GekkoNet resends our last inputs for a while
+        if (!g_gkS) return;
+        if (g_lingerUntil && (int)(GetTickCount() - g_lingerUntil) < 0) {
+            gekko_network_poll(g_gkS);
+        } else {
+            g_lingerUntil = 0;
+            GkClose();
+        }
+        return;
+    }
     // After a fight: resend our last inputs until the other side has them all.
     if (g_lingerUntil && (int)(GetTickCount() - g_lingerUntil) < 0) {
         uint8_t pkt[kMaxPacket];
@@ -1113,6 +1369,7 @@ void NetplayNoteChecksum(unsigned frame, uint32_t value, uint32_t charHash) {
     Ck& c = CkFor((int)frame);
     if (c.mineFinal) return;  // already sent; a re-run past that point would be a bug
     c.mine = value;
+    if (g_gk && g_gkCk[frame % kCk].frame == (int)frame) *g_gkCk[frame % kCk].value = value;
     c.chMine = charHash;
     c.haveMine = true;
 }
@@ -1120,6 +1377,7 @@ void NetplayNoteChecksum(unsigned frame, uint32_t value, uint32_t charHash) {
 bool NetplayEnabled() { return g_mode != 0; }
 bool NetplaySessionActive() { return g_session; }
 bool NetplayPeerJoined() { return g_peerJoined; }
+bool NetplayLost() { return g_session && g_gk && g_gkLost; }
 void* NetplayLocalInput() { return g_localIn; }
 void* NetplayRemoteInput() { return g_remoteIn; }
 float NetplayPingMs() { return g_ping; }
@@ -1190,6 +1448,15 @@ bool NetplayBeginFight() {
     g_loggedStates = 0;
     g_latch = -1;
     g_ping = -1;
+    if (g_gk) {
+        g_localTop = g_remoteTop = -1;
+        if (!GkOpen()) {
+            Log("netplay: GekkoNet session could not be created - no netplay in this fight");
+            GkClose();
+            g_localIn = g_remoteIn = g_localQ = g_remoteQ = nullptr;
+            return false;
+        }
+    }
     g_session = true;
     g_totalRollbacks = g_totalStalls = g_totalFrames = 0;
     g_liveFrames = g_rollbacks = g_resimFrames = g_maxDepth = g_stalls = 0;
@@ -1236,34 +1503,15 @@ void NetplayEndFight(const char* why) {
 int NetplayPoll(unsigned nextFrame) {
     if (!g_session) return -1;
     if (g_mode == 3) return ScriptedRollback(nextFrame);  // playback: none, or a scripted one (rollback test)
+    if (g_gk) return GkPoll(nextFrame);
     if (g_mode == 1) PeerStep();
     int mismatch = -1;
     uint8_t pkt[kMaxPacket];
     int len;
     while ((len = Recv(pkt)) > 0) {
         g_peerJoined = true;  // Recv drops other fights' packets
-        if (pkt[0] == kPktPing && g_mode == 2 && len >= 9) {
-            pkt[0] = kPktPong;
-            Send(pkt, 9);
-        } else if (pkt[0] == kPktTimeSync && len >= 5) {
-            int v;
-            memcpy(&v, pkt + 1, 4);
-            g_remoteAdv = (float)v / 100.f;
-            g_haveRemoteAdv = true;
-        } else if (pkt[0] == kPktChecksum && len >= 9) {
-            int f;
-            uint32_t v;
-            memcpy(&f, pkt + 1, 4);
-            memcpy(&v, pkt + 5, 4);
-            if (f >= 0) {
-                Ck& c = CkFor(f);
-                c.theirs = v;
-                if (len >= 13) memcpy(&c.inTheirs, pkt + 9, 4);
-                if (len >= 17) memcpy(&c.chTheirs, pkt + 13, 4);
-                c.haveTheirs = true;
-                CkCompare(c);
-            }
-        } else if (pkt[0] == kPktInput) {
+        if (HandleOwnPacket(pkt, len)) continue;
+        if (pkt[0] == kPktInput) {
             int before = g_remoteTop;
             int first = ReadInputs(pkt, len, g_remote, &g_remoteTop, &g_peerAck);
             if (first < 0) continue;
@@ -1272,10 +1520,6 @@ int NetplayPoll(unsigned nextFrame) {
                     if (mismatch < 0 || f < mismatch) mismatch = f;
                 }
             }
-        } else if (pkt[0] == kPktPong) {
-            double t0;
-            memcpy(&t0, pkt + 1, 8);
-            g_ping = (float)(NowMs() - t0);
         }
     }
     return mismatch;
@@ -1286,6 +1530,7 @@ bool NetplayShouldWait(unsigned frame) {
         ScriptedDelay(frame);
         return ScriptedFreeze(frame);
     }
+    if (g_session && g_gk) return g_gkWait;
     if (!g_session || g_mode != 2 || !g_haveRemoteAdv) return false;
     float diff = (LocalAdvantage(frame) - g_remoteAdv) / 2.f;
     // Ahead of the other side: stretch this frame by 2 ms instead of freezing
@@ -1310,15 +1555,19 @@ bool NetplayTimeSyncSlowing() { return g_session && g_stretching; }
 // a rollback across that frame created them again and left the first set
 // suspended for good - one game then hung in the fight teardown waiting for
 // them (two-game test). Nothing the players do matters this early.
-constexpr int kConfirmedOnlyFrames = 16;
 bool NetplayCanAdvance(unsigned frame) {
     if (!g_session || g_mode == 3) return true;
+    if (g_gk) return g_gkAdvance || g_gkWait;
     if ((int)frame < kConfirmedOnlyFrames) return (int)frame <= g_remoteTop;
     return (int)frame <= g_remoteTop + kMaxAhead;
 }
 
 void NetplayPumpInputs(void* const* inputs, int numInputs) {
-    if (!g_session) return;
+    if (g_session && !g_gk) PumpInputs(inputs, numInputs);  // GekkoNet: GkPoll did, this frame's input had to be ready
+}
+
+namespace {
+void PumpInputs(void* const* inputs, int numInputs) {
     // Empty every input queue (the game no longer pops them in netplay
     // fights); keep the local player's and P2's device state.
     void* done[16];
@@ -1401,6 +1650,7 @@ void NetplayPumpInputs(void* const* inputs, int numInputs) {
     drain(g_remoteIn);
     for (int i = 0; i < numInputs; ++i) drain(inputs[i]);
 }
+}  // namespace
 
 // ---- pad check (debug): the controller read directly vs what the mod got ----------------
 // Logs every change of the XInput d-pad/buttons and of the local state the mod
@@ -1477,25 +1727,20 @@ void NetplayAdvanceLocal(unsigned frame, void* const* inputs, int numInputs) {
     }
     NetplayPumpInputs(inputs, numInputs);
     PadCheck(frame);
-    int f = (int)frame + g_delay;
-    In mine = g_localState;
-    if (g_mode == 2 && g_localSource == 1) {  // no second controller needed: repeat the other player
-        int src = f - g_echoFrames;
-        mine = (src >= 0 && src <= g_remoteTop) ? g_remote[src % kRingIn] : In{};
-    } else if (g_mode == 2 && (g_localSource == 2 || g_localSource == 3)) {
-        mine = ScriptedLocalInput(f);
-    }
-    g_local[f % kRingIn] = mine;
-    if (f > g_localTop) g_localTop = f;
     uint8_t pkt[kMaxPacket];
-    int len = WriteInputs(pkt, g_local, g_peerAck + 1, g_localTop, g_remoteTop);
-    Send(pkt, len);
+    if (!g_gk) {
+        int f = (int)frame + g_delay;
+        g_local[f % kRingIn] = g_mode == 2 ? LocalInputFor(f) : g_localState;
+        if (f > g_localTop) g_localTop = f;
+        int len = WriteInputs(pkt, g_local, g_peerAck + 1, g_localTop, g_remoteTop);
+        Send(pkt, len);
+    }
     if (frame % 10 == 0) {
         pkt[0] = kPktPing;
         double t0 = NowMs();
         memcpy(pkt + 1, &t0, 8);
         Send(pkt, 9);
-        if (g_mode == 2) {
+        if (g_mode == 2 && !g_gk) {
             g_lastLocalAdv = LocalAdvantage(frame);
             int v = (int)(g_lastLocalAdv * 100.f);
             pkt[0] = kPktTimeSync;
@@ -1563,7 +1808,7 @@ bool NetplayPop(void* queue, void* out, bool* ret) {
     } else if (queue == g_localQ) {
         in = g_latch <= g_localTop ? g_local[g_latch % kRingIn] : g_localState;
     } else if (queue == g_remoteQ) {
-        in = Predict(g_latch);
+        in = g_gk ? g_remote[g_latch % kRingIn] : Predict(g_latch);  // GekkoNet: as it asked to run the frame
         g_used[g_latch % kRingIn] = in;
         if (g_latch > g_usedTop) g_usedTop = g_latch;
     } else {

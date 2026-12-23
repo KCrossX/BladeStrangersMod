@@ -361,6 +361,23 @@ void MacroPulseConfirm(uint32_t frame) {
     }
 }
 
+void MacroHold(uint8_t slot, uint32_t buttons) {
+    if (g_state == kRecording || slot >= kSlots) return;
+    if (g_state != kPulsing) {
+        if (!g_numEv) Load();  // for the neutral states
+        memset(g_playUsed, 0, sizeof(g_playUsed));
+        g_state = kPulsing;
+    }
+    memset(g_play[slot], 0, kStateBytes);
+    for (int i = 0; i < g_numEv; ++i)
+        if (g_ev[i].slot == slot) {
+            memcpy(g_play[slot], g_ev[i].state, kStateBytes);
+            break;
+        }
+    memcpy(g_play[slot], &buttons, 4);
+    g_playUsed[slot] = true;
+}
+
 void MacroRelease() {
     if (g_state == kPlaying || g_state == kPulsing) g_state = kIdle;
 }

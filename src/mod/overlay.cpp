@@ -1,6 +1,7 @@
 #include "overlay.h"
 
 #include <GL/gl.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -77,7 +78,7 @@ struct Series {
         return m;
     }
 };
-Series g_rollback, g_ping, g_fps;
+Series g_rollback, g_ping, g_frame, g_work;
 
 bool OnTitleScreen() {
     auto mode = *static_cast<uintptr_t**>(GameRva(rva::kCurrentModeGlobal));
@@ -136,71 +137,139 @@ void Rect(float x, float y, float w, float h, float r, float g, float b, float a
     glEnd();
 }
 
-// Pulse graph of the last 4 s: a spike = a network hiccup / a rollback.
-void MiniGraph(float x, float y, float w, float h, const Series& s, float minScale, float r, float g, float b) {
-    Rect(x, y, w, h, 1, 1, 1, 0.08f);
-    float peak = s.Peak();
-    float scale = peak * 1.15f > minScale ? peak * 1.15f : minScale;
+// Pulse graph of the last 4 s: a spike = a network hiccup / a rollback / a late
+// frame. Values over the scale are cut at the top. guide > 0: a line there.
+void MiniGraph(float x, float y, float w, float h, const Series& s, float scale, float r, float g, float b,
+               float guide = 0, bool back = true) {
+    if (back) Rect(x, y, w, h, 1, 1, 1, 0.08f);
+    if (guide > 0) Rect(x, y + h - 1 - (h - 2) * (guide / scale), w, 1, 1, 1, 1, 0.35f);
     if (s.n < 2) return;
     glLineWidth(1.5f);
     glColor4f(r, g, b, 0.95f);
     glBegin(GL_LINE_STRIP);
     for (int i = 0; i < s.n; ++i) {
         float px = x + w * (float)(kSamples - s.n + i) / (kSamples - 1);
-        float py = y + h - 1 - (h - 2) * (s.At(i) / scale);
-        glVertex2f(px, py);
+        float v = s.At(i) / scale;
+        glVertex2f(px, y + h - 1 - (h - 2) * (v > 1 ? 1 : v));
     }
     glEnd();
     glLineWidth(1.f);
 }
 
-// Bottom-centre strip, values are current / average / peak over the last 4 s:
-// [ping graph] Ping 48 / 45 / 60 ms | [rollback graph] Rollback 2 / 0.4 / 7 f | Delay --
+// Graph scale in fixed steps, so a graph does not rescale with every peak.
+float StepScale(float peak, const float* steps, int n) {
+    for (int i = 0; i < n; ++i)
+        if (peak <= steps[i]) return steps[i];
+    return steps[n - 1];
+}
+
+// A label and up to three numbers, each in a cell as wide as its widest value
+// and right-aligned in it: nothing moves when a value goes from 99 to 100.
+struct Readout {
+    const char *label, *widest, *unit;  // widest: the widest value of a cell
+    int cells;
+    int px = 0;  // font size the widths below are for
+    float wLabel = 0, wCell = 0, wSlash = 0, wUnit = 0;
+    char text[3][8] = {"--", "--", "--"};
+    float cellText[3] = {};
+
+    float Width(HDC dc, const Font& f) {
+        if (px != f.px) {
+            px = f.px;
+            wLabel = (float)TextWidth(dc, f, label);
+            wCell = (float)TextWidth(dc, f, widest);
+            wSlash = (float)TextWidth(dc, f, " / ");
+            wUnit = (float)TextWidth(dc, f, unit);
+        }
+        return wLabel + cells * wCell + (cells - 1) * wSlash + wUnit;
+    }
+    void Set(HDC dc, const Font& f, int i, const char* fmt, float v, float limit) {
+        _snprintf_s(text[i], sizeof(text[i]), _TRUNCATE, fmt, v > limit ? limit : v);
+        cellText[i] = (float)TextWidth(dc, f, text[i]);
+    }
+    void Clear(HDC dc, const Font& f) {
+        for (int i = 0; i < 3; ++i) lstrcpyA(text[i], "--"), cellText[i] = (float)TextWidth(dc, f, "--");
+    }
+    void Draw(const Font& f, float x, float base) const {
+        Text(f, x, base, label, 0.92f, 0.92f, 0.95f);
+        x += wLabel;
+        for (int i = 0; i < cells; ++i) {
+            Text(f, x + wCell - cellText[i], base, text[i], 0.92f, 0.92f, 0.95f);
+            x += wCell;
+            if (i + 1 < cells) Text(f, x, base, " / ", 0.92f, 0.92f, 0.95f), x += wSlash;
+        }
+        Text(f, x, base, unit, 0.92f, 0.92f, 0.95f);
+    }
+};
+
+// Bottom-centre strip, always the same size; values are current / average /
+// peak over the last 4 s, refreshed 4 times a second to be readable:
+// [graph] Ping 48 / 45 / 60 ms | [graph] Rollback 2 / 0.4 / 7 f | Delay 2 f |
+// [graph] Frame 16.8 / 16.7 / 25.1 ms  Work 5.2 ms
+// Frame = time from one shown frame to the next (line at 16.7 ms = 60 a
+// second); work = the part of it the game and the mod were busy.
 void Strip(HDC dc, int w, int h) {
     const Font& f = g_small;
-    char ping[64], rb[64], delay[32], fps[64];
-    if (g_fps.n)
-        _snprintf_s(fps, sizeof(fps), _TRUNCATE, "FPS %.0f / %.0f / %.0f", g_fps.At(g_fps.n - 1), g_fps.Avg(),
-                    g_fps.Min());
-    else
-        lstrcpyA(fps, "FPS --");
-    if (g_ping.n)
-        _snprintf_s(ping, sizeof(ping), _TRUNCATE, "Ping %.0f / %.0f / %.0f ms", g_ping.At(g_ping.n - 1), g_ping.Avg(),
-                    g_ping.Peak());
-    else
-        lstrcpyA(ping, "Ping --");
-    if (g_rollback.n)
-        _snprintf_s(rb, sizeof(rb), _TRUNCATE, "Rollback %.0f / %.1f / %.0f f", g_rollback.At(g_rollback.n - 1),
-                    g_rollback.Avg(), g_rollback.Peak());
-    else
-        lstrcpyA(rb, "Rollback --");
-    if (NetplaySessionActive())
-        _snprintf_s(delay, sizeof(delay), _TRUNCATE, "Delay %df", NetplayDelay());
-    else
-        lstrcpyA(delay, "Delay --");
+    static Readout s_ping{"Ping ", "000", " ms", 3}, s_rb{"Rollback ", "00.0", " f", 3}, s_delay{"Delay ", "0", " f", 1},
+        s_frame{"Frame ", "000.0", " ms", 3}, s_work{"Work ", "000.0", " ms", 1};
+    float wPing = s_ping.Width(dc, f), wRb = s_rb.Width(dc, f), wDelay = s_delay.Width(dc, f),
+          wFrame = s_frame.Width(dc, f), wWork = s_work.Width(dc, f);
+    static unsigned s_tick = 0;
+    static int s_px = 0;
+    if (s_tick++ % 15 == 0 || s_px != f.px) {
+        s_px = f.px;
+        if (g_ping.n) {
+            s_ping.Set(dc, f, 0, "%.0f", g_ping.At(g_ping.n - 1), 999);
+            s_ping.Set(dc, f, 1, "%.0f", g_ping.Avg(), 999);
+            s_ping.Set(dc, f, 2, "%.0f", g_ping.Peak(), 999);
+        } else {
+            s_ping.Clear(dc, f);
+        }
+        if (g_rollback.n) {
+            s_rb.Set(dc, f, 0, "%.0f", g_rollback.At(g_rollback.n - 1), 99);
+            s_rb.Set(dc, f, 1, "%.1f", g_rollback.Avg(), 99);
+            s_rb.Set(dc, f, 2, "%.0f", g_rollback.Peak(), 99);
+        } else {
+            s_rb.Clear(dc, f);
+        }
+        if (NetplaySessionActive()) s_delay.Set(dc, f, 0, "%.0f", (float)NetplayDelay(), 9);
+        else s_delay.Clear(dc, f);
+        if (g_frame.n) {
+            s_frame.Set(dc, f, 0, "%.1f", g_frame.At(g_frame.n - 1), 999.9f);
+            s_frame.Set(dc, f, 1, "%.1f", g_frame.Avg(), 999.9f);
+            s_frame.Set(dc, f, 2, "%.1f", g_frame.Peak(), 999.9f);
+            s_work.Set(dc, f, 0, "%.1f", g_work.Avg(), 999.9f);
+        } else {
+            s_frame.Clear(dc, f);
+            s_work.Clear(dc, f);
+        }
+    }
 
     float pad = f.px * 0.7f, gap = f.px * 0.5f, sep = f.px * 1.2f;
     float gw = f.px * 4.5f, barH = f.px * 1.9f, gh = barH - f.px * 0.7f;
-    float tw1 = (float)TextWidth(dc, f, ping), tw2 = (float)TextWidth(dc, f, rb), tw3 = (float)TextWidth(dc, f, delay);
-    float tw4 = (float)TextWidth(dc, f, fps);
-    float total = pad + gw + gap + tw1 + sep + gw + gap + tw2 + sep + tw3 + sep + gw + gap + tw4 + pad;
-    float x = (w - total) * 0.5f, y = h - barH - f.px * 0.4f;
+    float total = pad + gw + gap + wPing + sep + gw + gap + wRb + sep + wDelay + sep + gw + gap + wFrame + sep + wWork + pad;
+    float x = floorf((w - total) * 0.5f), y = h - barH - f.px * 0.4f;
     Rect(x, y, total, barH, 0.05f, 0.05f, 0.08f, 0.6f);
     float gy = y + (barH - gh) * 0.5f, base = y + barH * 0.5f + f.px * 0.36f;
     float cx = x + pad;
-    MiniGraph(cx, gy, gw, gh, g_ping, 60.f, 0.35f, 0.8f, 1.f);
+    static const float kPingSteps[] = {100, 250, 500, 1000}, kRbSteps[] = {8, 16, 32};
+    MiniGraph(cx, gy, gw, gh, g_ping, StepScale(g_ping.Peak(), kPingSteps, 4), 0.35f, 0.8f, 1.f);
     cx += gw + gap;
-    Text(f, cx, base, ping, 0.92f, 0.92f, 0.95f);
-    cx += tw1 + sep;
-    MiniGraph(cx, gy, gw, gh, g_rollback, 8.f, 1.f, 0.7f, 0.25f);
+    s_ping.Draw(f, cx, base);
+    cx += wPing + sep;
+    MiniGraph(cx, gy, gw, gh, g_rollback, StepScale(g_rollback.Peak(), kRbSteps, 3), 1.f, 0.7f, 0.25f);
     cx += gw + gap;
-    Text(f, cx, base, rb, 0.92f, 0.92f, 0.95f);
-    cx += tw2 + sep;
-    Text(f, cx, base, delay, 0.92f, 0.92f, 0.95f);
-    cx += tw3 + sep;
-    MiniGraph(cx, gy, gw, gh, g_fps, 60.f, 0.45f, 0.95f, 0.45f);
+    s_rb.Draw(f, cx, base);
+    cx += wRb + sep;
+    s_delay.Draw(f, cx, base);
+    cx += wDelay + sep;
+    constexpr float kFrameScale = 50.f;  // ms at the top of the graph
+    MiniGraph(cx, gy, gw, gh, g_frame, kFrameScale, 0.45f, 0.95f, 0.45f, 16.667f);
+    MiniGraph(cx, gy, gw, gh, g_work, kFrameScale, 0.95f, 0.55f, 0.75f, 0, false);
     cx += gw + gap;
-    Text(f, cx, base, fps, 0.92f, 0.92f, 0.95f);
+    s_frame.Draw(f, cx, base);
+    cx += wFrame + sep;
+    s_work.Draw(f, cx, base);
 }
 
 }  // namespace
@@ -218,7 +287,10 @@ void OverlaySetUnsupported(unsigned long peTimestamp) {
 void OverlayToggleStats() { g_showStats = !g_showStats; }
 void OverlayPushRollback(int frames) { g_rollback.Push((float)frames); }
 void OverlayPushPing(float ms) { g_ping.Push(ms); }
-void OverlayPushFps(float fps) { g_fps.Push(fps); }
+void OverlayPushFrame(float ms, float workMs) {
+    g_frame.Push(ms);
+    g_work.Push(workMs);
+}
 
 void OverlayDraw(HDC dc) {
     bool inFight = !g_unsupported && BattleCurrent() != nullptr;

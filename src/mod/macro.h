@@ -31,5 +31,7 @@ bool MacroKnows(uint32_t screen);  // the recording has steps on this screen
 bool MacroPlay(uint32_t fromScreen);
 // Presses confirm once a second with the recording's own press.
 void MacroPulseConfirm(uint32_t frame);
+// Holds these buttons on a device slot (0 and 1 are the two players) until changed.
+void MacroHold(uint8_t slot, uint32_t buttons);
 void MacroRelease();  // real devices again
 }  // namespace mod

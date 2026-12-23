@@ -1721,6 +1721,12 @@ void NetModeUpdate(void* app) {
     unsigned n = g_frame;
     SaveStateCheckHeaps("at the start of a frame (after the previous draw)", n);
     int m = NetplayPoll(n);
+    if (NetplayLost()) {
+        Log("netplay: connection lost at frame %u - netplay stops, the fight goes on locally", n);
+        NetStop("the other game stopped answering");
+        RunFrame(app, false);
+        return;
+    }
     if (m >= 0) {
         LARGE_INTEGER a, b;
         QueryPerformanceCounter(&a);

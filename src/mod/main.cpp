@@ -253,9 +253,9 @@ void ReportFrame() {
     double interval = g_lastSwapEnd ? 1000.0 * double(now - g_lastSwapEnd) / double(g_frameProfFreq.QuadPart) : 0;
     FfNote(interval, now);
     FightProfFrameEnd(interval, BattleCurrent() != nullptr, AllocProfLastBgmKb());
-    if (interval > 0 && BattleCurrent()) {  // overlay FPS graph: one sample per presented frame
-        double fps = 1000.0 / interval;
-        OverlayPushFps((float)(fps > 120 ? 120 : fps));
+    if (interval > 0 && BattleCurrent()) {  // overlay frame time graph: one sample per presented frame
+        double work = interval - g_frameProf[kProfPacing] - g_frameProf[kProfSwap];
+        OverlayPushFrame((float)interval, (float)(work > 0 ? work : 0));
     }
     if (g_lastSwapEnd && NetplaySessionActive() && g_slowLogs < 120) {
         if (interval > 25.0) {

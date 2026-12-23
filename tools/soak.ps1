@@ -6,11 +6,20 @@
 #   tools\soak.ps1 -Fights 3 -Set rollback.sprite_pages_out=0     (A/B a setting)
 #   tools\soak.ps1 -Fights 10 -SaveBaseline
 #   tools\soak.ps1 -Fights 1 -Replay replay-20261201-075146.bsr  (quick check, one copy)
+#   tools\soak.ps1 -Fights 4 -Seed 7            (random characters, stages and inputs)
+#   tools\soak.ps1 -Fights 1 -Seed 7 -Drop kill    (one copy is closed mid-fight; the other must carry on)
+#   tools\soak.ps1 -Fights 1 -Seed 7 -Drop freeze -FreezeSeconds 15    (one copy stops responding for a while)
 # Logs and report: test-runs\<time>\. Needs game\macro.bin (record with Home).
 param(
     [int] $Fights = 3,
     [string[]] $Set = @(),          # section.key=value, for both copies
     [int] $MinutesPerFight = 6,
+    [int] $Seed = 0,                # not 0: random picks and other inputs from this seed
+    [switch] $SameStage,             # with -Seed: both copies on one stage (else each picks its own)
+    [ValidateSet('', 'kill', 'freeze')] [string] $Drop = '',
+    [int] $DropAfter = 0,           # seconds into fight 1; 0 = 15-90, from the seed
+    [int] $DropCopy = 0,            # 1 or 2; 0 = from the seed
+    [int] $FreezeSeconds = 15,
     [string] $Replay = '',          # one copy replays this .bsr (in game\replays) with scripted rollbacks instead
     [switch] $SaveBaseline
 )
@@ -20,6 +29,13 @@ $dirs = @((Join-Path $root 'game'), (Join-Path $root 'game2'))
 if ($Replay) { $dirs = @($dirs[0]) }
 $baselineFile = Join-Path $root 'tools\soak-baseline.json'
 $inv = [Globalization.CultureInfo]::InvariantCulture
+if ($Drop) {
+    $dice = New-Object Random ($Seed + 1000)
+    if (-not $DropAfter) { $DropAfter = $dice.Next(15, 90) }
+    if (-not $DropCopy) { $DropCopy = $dice.Next(1, 3) }
+    $MinutesPerFight = [Math]::Max($MinutesPerFight, 9)  # the fight may end by its timers
+}
+$long = $Drop -eq 'kill' -or ($Drop -and $FreezeSeconds -ge 10)  # netplay gives up after 10 s
 
 if (Get-Process game -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($dirs -contains (Split-Path $_.Path)) }) {
     throw 'A game copy is already running - close it first.'
@@ -68,6 +84,11 @@ try {
         $ini = [IO.File]::ReadAllLines((Join-Path $d 'bsmod.ini'))
         $ini = Set-IniValue $ini 'test' 'fights' $Fights
         $ini = Set-IniValue $ini 'replay' 'record' 0
+        if ($Seed) {
+            $ini = Set-IniValue $ini 'test' 'random_select' $Seed
+            if (-not $SameStage) { $ini = Set-IniValue $ini 'test' 'stage_seed' ($Seed * 2 + 1 + [array]::IndexOf($dirs, $d)) }
+            $ini = Set-IniValue $ini 'netplay' 'input_seed' ($Seed * 2 + [array]::IndexOf($dirs, $d))
+        }
         if ($Replay) {
             $ini = Set-IniValue $ini 'netplay' 'mode' 3
             $ini = Set-IniValue $ini 'replay' 'file' "replays/$(Split-Path $Replay -Leaf)"
@@ -88,13 +109,31 @@ try {
     $deadline = $started.AddMinutes(2 + $Fights * $MinutesPerFight)
     $peak = @(0.0, 0.0)
     $size = @(0, 0); $grew = @((Get-Date), (Get-Date)); $oneGone = $null
+    $dropped = $false; $fightAt = $null
     while ($true) {
         Start-Sleep 5
         $now = Get-Date
+        if ($Drop -and -not $dropped) {
+            if (-not $fightAt -and (Read-Log $logs[0]) -match 'netplay last 10 s') { $fightAt = $now }
+            if ($fightAt -and ($now - $fightAt).TotalSeconds -ge $DropAfter) {
+                $dropped = $true
+                $v = $procs[$DropCopy - 1]
+                if ($Drop -eq 'kill') { Stop-Process -Id $v.Id -Force -Confirm:$false }
+                else {
+                    if (-not ('SoakNt' -as [type])) {
+                        Add-Type 'using System; using System.Runtime.InteropServices; public static class SoakNt { [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h); [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr h); }'
+                    }
+                    [void][SoakNt]::NtSuspendProcess($v.Handle)
+                    Start-Sleep $FreezeSeconds
+                    [void][SoakNt]::NtResumeProcess($v.Handle)
+                }
+                $now = Get-Date; $grew = @($now, $now)
+            }
+        }
         if ((Get-CommitFree) -lt 0.8) { $fail.Add('the PC is almost out of memory - run stopped'); break }
         $alive = @($procs | Where-Object { -not $_.HasExited })
         if ($alive.Count -eq 0) { break }
-        if ($alive.Count -lt $dirs.Count) {
+        if ($alive.Count -lt $dirs.Count -and -not ($dropped -and $long)) {
             if (-not $oneGone) { $oneGone = $now }
             elseif (($now - $oneGone).TotalSeconds -gt 60) { $fail.Add('one copy closed, the other kept running'); break }
         }
@@ -161,10 +200,16 @@ function Get-Metrics([string] $t) {
 $metrics = @()
 for ($i = 0; $i -lt $dirs.Count; ++$i) {
     $copy = "copy $($i + 1)"
+    $isVictim = $Drop -and $i -eq $DropCopy - 1
     $t = Read-Log $logs[$i]
     [IO.File]::WriteAllText((Join-Path $run "copy$($i + 1).log"), $t)
+    if ($isVictim -and $Drop -eq 'kill') { continue }  # closed on purpose
     $over = [regex]::Matches($t, 'netplay: fight over \((.*?)\) - (\d+) frames')
-    if ($Replay) {
+    if ($long) {
+        if (-not $dropped) { $fail.Add('the fight ended before the drop') }
+        elseif ($t -notmatch 'netplay stops') { $fail.Add("$copy did not notice that the other one was gone") }
+        if (-not $isVictim -and $t -match 'WATCHDOG.*') { $fail.Add("$copy got stuck: $($Matches[0].Trim())") }
+    } elseif ($Replay) {
         $good = [regex]::Matches($t, 'replay: playback ended at frame \d+ - all (\d+) checked frames matched').Count
         if ($t -match 'replay: playback ended.*DIVERGED.*') { $fail.Add($Matches[0].Trim()) }
         if ($t -match 'replay: WARNING.*') { $fail.Add($Matches[0].Trim()) }
@@ -176,15 +221,34 @@ for ($i = 0; $i -lt $dirs.Count; ++$i) {
     if ($t -notmatch 'autotest: DONE') { $fail.Add("$copy did not finish the run" + $(if ($t -match 'autotest: (STUCK.*|NO MENU.*)') { " ($($Matches[1].Trim()))" })) }
     foreach ($m in [regex]::Matches($t, 'sync check - (\d+) checksums matched, (\d+) DESYNCS')) {
         if ([int]$m.Groups[2].Value) { $fail.Add("$copy had $($m.Groups[2].Value) desynced frames in a fight") }
+        elseif ($long) { }
         elseif (-not [int]$m.Groups[1].Value) { $fail.Add("$copy had a fight with no checksums compared") }
     }
     if ($t -cmatch '(?m)^.*FATAL:.*$') { $fail.Add("$copy crash log: $($Matches[0].Trim())") }
     $metrics += , (Get-Metrics $t)
 }
 
+# Both copies must have had the same fights, or the run says nothing.
+$chars = @()
+for ($i = 0; $i -lt $dirs.Count; ++$i) {
+    $t = [IO.File]::ReadAllText((Join-Path $run "copy$($i + 1).log"))
+    $chars += , @([regex]::Matches($t, 'autotest: characters (\w+ vs \w+)') | ForEach-Object { $_.Groups[1].Value })
+}
+if ($dirs.Count -eq 2 -and -not $Drop -and ($chars[0] -join ',') -ne ($chars[1] -join ',')) {
+    $fail.Add("the copies had different characters: $($chars[0] -join ', ') / $($chars[1] -join ', ')")
+}
+
 $out = New-Object Collections.Generic.List[string]
 $mins = [Math]::Round(((Get-Date) - $started).TotalMinutes, 1)
 $out.Add($(if ($fail.Count) { 'FAIL' } else { 'PASS' }) + " - $Fights fights, $mins min" + $(if ($Set) { ", $($Set -join ' ')" }))
+if ($Drop) { $out[0] += ", copy $DropCopy " + $(if ($Drop -eq 'kill') { 'closed' } else { "frozen $FreezeSeconds s" }) + " $DropAfter s into the fight" }
+if ($Seed) { $out[0] += ", seed $Seed" }
+if ($chars[0].Count) { $out.Add("  fights: $($chars[0] -join ', ')") }
+$stages = @(for ($i = 0; $i -lt $dirs.Count; ++$i) {
+    $t = [IO.File]::ReadAllText((Join-Path $run "copy$($i + 1).log"))
+    , @([regex]::Matches($t, 'stage music (\d+) KB') | ForEach-Object { $_.Groups[1].Value })
+})
+if ($Seed -and $stages[0].Count) { $out.Add("  stages by music size (KB): " + (($stages | ForEach-Object { $_ -join ', ' }) -join '  |  ')) }
 foreach ($f in ($fail | Select-Object -Unique)) { $out.Add("  ! $f") }
 if (-not $Replay -and $metrics[0] -and $metrics[1]) {
     $base = if (Test-Path $baselineFile) { Get-Content $baselineFile -Raw | ConvertFrom-Json } else { $null }
