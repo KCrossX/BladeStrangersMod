@@ -1115,3 +1115,54 @@ under Phase 5.
 | NetPlayManager (primary) | `0x5563F0` |
 | RHeap / RFreeSizeHeap | `0x563AC8` / `0x566444` |
 | RTask | `0x565EEC` |
+
+## The game's online session, from BSIM (read 2026-12-24)
+
+Source: Blade Strangers Improvement Mod 0.4.5 by CodeEpsilon-5
+(https://github.com/CodeEpsilon-5/BladeStrangersImprovementMod, commit
+`f67cd1f`), a working GekkoNet rollback mod for the same game build. GPLv3 with
+an exception for combining it with the game; the author allowed us to use it as
+a reference. Facts below are from reading its source; **none is checked in our
+own runs yet**.
+
+**It plays inside the game's own online match**, which replaces our earlier
+"don't reuse this path" plan. The game's rooms, matchmaking, character and
+stage choice and synchronized round start stay; only the ticks of a round are
+taken over:
+
+- Hook the session tick `0x1979F0` (cdecl, returns 0 = wait). During a rollback
+  round it does not run the original and returns 1 for ticks GekkoNet asked for,
+  0 for paused ones. `GameApp::tick` (`0x091720`) is run once per requested tick.
+- Takes over at battle state 9 (`[[0x5F08EC]+0x20]`, start of the round's
+  intro), the same tick on both sides. **One GekkoNet session per round**; between
+  rounds the game's own netcode runs, so loading is never rolled back.
+- The round id sent with every packet is a hash of the random state, round data
+  and tick: different starting states never connect, and the game's netcode
+  carries on (5 s limit).
+- A round ends once `[net]->+0x28` (request) has been set on a tick 10 frames
+  old (no rollback can reach it), then both run a fixed number of extra ticks
+  with empty input, so both hand back on the same tick.
+- Before handing back: `[net+0x0C]` = timeGetTime, or the game takes the round for a hang.
+- Connection lost mid-round: setting the 16-bit `[net+0x130A]` above `0x708`
+  makes **the game itself** report a connection error and leave.
+- Input per player is 15 bits (`0x49108C` table), written as raw state to
+  `net+0x1774+i*0x378+0x318`, then `0x2CA560`. We send 52 bytes.
+- Local player: `0x193220` fastcall([net+4]): 0, 1, or 0xFF for spectators.
+  Members: `[net+4]+0x118`, 4 of 0xB0 bytes, Steam id first; lock at `+0x578`.
+
+**Steam:** the flat functions of the game's own `steam_api.dll`
+(`SteamAPI_ISteamNetworking_SendP2PPacket` / `IsP2PPacketAvailable` /
+`ReadP2PPacket`, interface `SteamNetworking005`), on a P2P channel the game
+doesn't use (71), at most 1200 bytes a packet. Who has the mod is shown through
+lobby member data (`SetLobbyMemberData`, key `bsrollback`).
+
+**Threads (new for us):** online, the network threads use the Main heap. Loads
+must leave the session, matchmaking and connection-pool objects alone; other
+threads' allocations must come from outside the saved memory and their frees
+wait for the round's end; and the network step `0x1A5930` must not run during a
+save or load (it changes reference counts).
+
+**Same conclusions as ours, found separately:** the end-of-round wait for the
+voice line follows real audio (`0x298E10`; it uses a fixed 120 ticks), sounds
+must play on through a rollback, sprite pixels must stay out of the saves, locks
+must keep their live state.

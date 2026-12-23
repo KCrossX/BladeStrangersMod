@@ -1,0 +1,13 @@
+Blade Strangers Rollback
+Copyright (C) 2026 KCrossX
+
+Additional permission under GNU GPL version 3 section 7
+
+If you modify this program, or any covered work, by linking or combining it
+with the game Blade Strangers (or a modified version of that game), including
+by loading it into the running game, the licensors of this program grant you
+additional permission to convey the resulting work. The Corresponding Source
+for the resulting work need not include the source code of Blade Strangers.
+
+This permission applies to this program only. It gives no rights to the game
+Blade Strangers itself.

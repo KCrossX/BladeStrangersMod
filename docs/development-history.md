@@ -38,8 +38,8 @@ A side quest (input latency / frame pacing) came up along the way; see §6.
 ## 2. Setup
 
 - **Working copy.** All work happens on a copy of the Steam install at
-  `C:\Users\kadir\BladeStrangersMod\game`; the Steam folder is untouched. The
-  copy runs fine outside the Steam folder (with Steam running).
+  `game\` in the repository; the Steam folder is untouched. The copy
+  runs fine outside the Steam folder (with Steam running).
 - **Binary facts.** `game.exe` is 32-bit x86, OpenGL (with a bundled GLEW),
   Large Address Aware, ASLR on, PE timestamp 1617093048. It is wrapped in
   **SteamStub DRM variant 3.1** (`.bind` section). MSVC RTTI is intact, so class
