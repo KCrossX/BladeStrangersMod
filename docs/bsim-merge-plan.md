@@ -86,6 +86,9 @@ each tick once, without the replays.
 
 ### 5. Training mode extension
 - Savestates, pause and frame advance, with their own menu tab. 0.6.0 has what it needs.
+- Written on 2026-12-24, together with a hitbox viewer and a frame meter (`bsim_training.dll`, branch
+  `training-mode`), with pausing and single frames. Pull request:
+  https://github.com/CodeEpsilon-5/BladeStrangersImprovementMod/pull/2. Notes: docs/re-notes.md.
 
 ### 6. Wind down this repository
 - README points players to BSIM. The repository stays up for its notes and history.

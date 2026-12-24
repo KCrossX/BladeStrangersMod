@@ -9,6 +9,8 @@ param(
     [int] $ReplayEvery = 540,        # ticks between two tests of saving and loading
     [string] $Build = 'build-release',
     [switch] $Stress,
+    [int] $Training = 0,             # tests bsim_training.dll instead: 5 in training mode, 4 in versus against someone who blocks
+    [switch] $FindFreeze,            # with -Training: only looks for a super, for its scene freeze
     [int] $Minutes = 9,
     [string] $Distro = 'Ubuntu-24.04',
     [string] $Repo = 'bsim',         # in the home folder there
@@ -49,6 +51,11 @@ seed=$Seed
 fight_ticks=$FightTicks
 replay_every=$ReplayEvery
 stress=$([int][bool]$Stress)
+training=$Training
+find_freeze=$([int][bool]$FindFreeze)
+[extension.training]
+outside_training=$([int]($Training -eq 4))
+hitstop=1
 "@ | Set-Content (Join-Path $dir 'bsrollback.ini') -Encoding ascii
 $log = Join-Path $dir 'bsrollback.log'
 Remove-Item $log, (Join-Path $dir 'autoplay-*.ppm') -ErrorAction SilentlyContinue
@@ -69,10 +76,10 @@ $bad = @()
 if ($text -notmatch 'autoplay: DONE') { $bad += 'did not finish' }
 if ($text -match 'CRASH|ABORT') { $bad += 'crashed' }
 if ($text -match 'autoplay: FAILED') { $bad += 'a part failed' }
-if ($text -notmatch 'pictures: [1-9]\d* compared, [1-9]\d* the same, 0 DIFFERENT') { $bad += 'pictures' }
-if ($text -match 'save and load: (\d+) replays, (\d+) the same, (\d+) refused' -and ($Matches[1] -ne $Matches[2] -or $Matches[1] -eq '0' -or $Matches[3] -ne '0')) { $bad += 'save and load' }
+if (-not $Training -and $text -notmatch 'pictures: [1-9]\d* compared, [1-9]\d* the same, 0 DIFFERENT') { $bad += 'pictures' }
+if (-not $Training -and $text -match 'save and load: (\d+) replays, (\d+) the same, (\d+) refused' -and ($Matches[1] -ne $Matches[2] -or $Matches[1] -eq '0' -or $Matches[3] -ne '0')) { $bad += 'save and load' }
 # Not all of them: other buttons change nothing while neither fighter can act.
-if ($text -notmatch 'controls: (\d+) of (\d+) replays with other buttons came out different; 0 moments' -or [int]$Matches[1] -lt 1 -or [int]$Matches[1] -lt 0.8 * [int]$Matches[2]) { $bad += 'controls' }
+if (-not $Training -and ($text -notmatch 'controls: (\d+) of (\d+) replays with other buttons came out different; 0 moments' -or [int]$Matches[1] -lt 1 -or [int]$Matches[1] -lt 0.8 * [int]$Matches[2])) { $bad += 'controls' }
 if ($Stress -and $text -match '(STRESS|GEKKO):\s+DIFFERENT') { $bad += 'stress test' }
 if ($Stress -and -not ($text -match 'F4 is done' -and $text -match 'F3 is done' -and $text -match 'GEKKO:\s+PASS')) { $bad += 'stress test not finished' }
 if ($bad) { 'FAIL: ' + ($bad -join ', ') + "  ($run)"; exit 1 }

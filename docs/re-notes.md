@@ -1299,3 +1299,54 @@ game's own time for drawing, medians:
 | 11 to the left, again | 2.56 ms | 1.74 ms | 0.62 ms |
 
 So 22 to 40 % less. Still not tested: online, other graphics cards, Wine, and a change of the OpenGL context.
+
+## Hitboxes, frames and training mode (2026-12-24)
+
+Offsets from the start of game.exe, or from the start of a fighter.
+
+- **Hitboxes that the game compares**: `0x234F40` (cdecl, once per tick) looks for overlaps in five lists and the lists are
+  emptied right after it. So copy them in a hook in front of it. Entries start with the handle, centre (3 floats) and half
+  size (3 floats), in world coordinates. At most 256 each:
+
+| List | Entries | Count | Entry size |
+|---|---|---|---|
+| Attacks (byte `+0x1C` = 2 or 0xA: throw) | pointer at `0x5FB500` | `0x616104 + 4 * [0x61611C]` | 0x6C |
+| Guard | `0x608D04` | `0x61610C` | 0x6C |
+| Can be hit | `0x60F904` | `0x616110` | 0x24 |
+| Push | `0x611D04` | `0x616114` | 0x20 |
+| Can be thrown | `0x613D04` | `0x616118` | 0x24 |
+
+- An object that stands still adds nothing to the lists: hitstop (`+0x1BD6` above 0), or one of the timers `+0x32`, `+0x36`,
+  `+0x3A` above 0 without bit 0x10 of `+0x2C`.
+- **Camera of the fighters**: pointer at `0x5F8160`; `+0x1F0` is projection * view, 4 rows of 4 floats.
+- **Fighter**: `+0x1C22` action, `+0x262E` frame of the action (from 1, stops in hitstop), `+0x2636` animation, `+0x30` counts
+  every tick.
+- **Actions**: below 33 free, 33 to 353 attacks (34 and 35 are light attacks, not dashes), 354/355 guard up, 357 blocking,
+  359/360 hit standing, 384 hit into the air, 394 down, 396 getting up.
+- **Scene freeze of a super**: one of the timers `+0x32`, `+0x36`, `+0x3A` above 0. Which one, and in which fighter, differs per
+  super: in recorded fights `+0x3A` was 89 in both, and Gunvolt's super uses another one while he himself goes on moving
+  (188 ticks in all).
+- **Buttons of a device** (table at `0x4A8280`: number, device bit, key, button, buttons it stands for): E 2, S 4, L 8, H 0x10;
+  0x40 is H+E+S in one. Neutral H+S+E is the usual super and costs 1000 of the skill gauge (`+0x1BE0`, at most 3000).
+- **Presses during a pause**: the game reads the buttons (`0x2C2530`, `0x2CA560`) before the tick `0x091720`, on every drawn
+  frame. An extension that leaves out ticks loses the presses: the next tick sees the button as held, and no move comes
+  out. Both kinds have to be passed on: device `+0x14` / `+0x18`, and per key `+0x4B6` / `+0x585` of the keyboard or
+  controller (lists at input manager `+0x60`, 7 of 12 bytes; entry `+0x0C`).
+- **Training mode**: fight object `+0x18768` = 7. Sixth entry of the main menu (`LGameMode_start_training`, vtable `0x544334`).
+
+Tested with `tools/bsim-autoplay/run.ps1 -Repo bsim-training -Fights 1 -Training 5` (4 = versus against someone who blocks): two
+loads, 478 of 478 ticks the same afterwards; the pause stands still, and single frames are one tick each. The overlay takes
+about 0.5 ms per frame. `-FindFreeze` does a super and takes pictures of its freeze. The boxes sit on the fighters in the pictures. Not tested: other window sizes, fullscreen, Wine, throws
+and most characters, and the numbers against published frame data.
+
+## Framebuffers (2026-12-24, for the review of BSIM pull request 1)
+
+- One class does it all (`0x2F65F0` delete, `0x2F6750` attach the texture, `0x2F6850` set up, `0x2F69D0` switch to it and
+  check). Object: framebuffer `+0x0C`, depth renderbuffer `+0x10`, texture object `+0x14` (counted reference).
+- `glRenderbufferStorage` is called once, for a renderbuffer that was just made and isn't attached yet.
+  `glDeleteRenderbuffers` once, right after the framebuffer itself was deleted.
+- Never called: `glFramebufferTexture`, `glFramebufferTextureLayer`, `glFramebufferTexture1D/3D`, and all EXT ones. Their names
+  are in game.exe only because GLEW is.
+- `glDeleteTextures` has one caller (`0x2AA220`), from the texture object's destructor and from setting it up again.
+- Checked in the game with a temporary build that also asked the driver: two fights with F4 and F3, over 96,000 remembered
+  answers, 0 wrong; 7 framebuffers in each of them; no texture deleted while attached. Resizing and fullscreen not tried.

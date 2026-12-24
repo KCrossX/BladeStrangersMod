@@ -64,6 +64,7 @@ auto Random(uint32_t n) -> uint32_t {
 
 // ---- Buttons: in place of what the devices send, once per tick that is played (not per replay)
 constexpr size_t kStateSize = 0x34, kSlots = 8;
+constexpr uint32_t kE = 2, kS = 4, kL = 8, kH = 0x10;  // the device's bits, from the table at 0x4A8280
 constexpr uint32_t kDown = 0x44000, kUp = 0x22000, kLeft = 0x88000, kRight = 0x110000;
 struct Event {
     uint32_t screen, on_screen, time;
@@ -74,6 +75,7 @@ std::vector<Event> g_macro;
 std::array<std::array<uint8_t, kStateSize>, 2> g_neutral = {}, g_state = {};
 std::array<uint32_t, kSlots> g_popped = {};
 uint32_t g_now = 0;  // ticks, counted outside of the rollback
+uint32_t g_reads = 0;  // moments that the devices are read. In a pause they still are, once per drawn frame
 
 using PopFn = bool(__fastcall*)(void* queue, void*, void* out);
 PopFn g_real_pop = nullptr;
@@ -83,8 +85,8 @@ bool __fastcall PopHook(void* queue, void*, void* out) {
     const uint32_t manager = Global(kInputManager);
     for (uint32_t slot = 0; manager != 0 && slot < 2; ++slot) {
         const uint32_t device = At<uint32_t>(manager + 4 + slot * 4);
-        if (device != 0 && device + kQueueInDevice == uint32_t(reinterpret_cast<uintptr_t>(queue)) && g_popped[slot] != g_now) {
-            g_popped[slot] = g_now;
+        if (device != 0 && device + kQueueInDevice == uint32_t(reinterpret_cast<uintptr_t>(queue)) && g_popped[slot] != g_reads) {
+            g_popped[slot] = g_reads;
             memcpy(out, g_state[slot].data(), kStateSize);
             return true;
         }
@@ -155,6 +157,10 @@ void Confirm(uint32_t time) {
     Hold(1, down ? 3 : 0);
 }
 
+uint32_t g_training = 0;  // how often to press down in the main menu to get to training mode. 0: play versus fights
+constexpr uint32_t kMainMenu = 0x544478, kTrainingStart = 0x544334;
+void SaveNextPicture();
+void MainMenuToTraining(uint32_t time);
 void Menus() {
     const uint32_t screen = Screen(), time = g_now - g_screen_since;
     if (screen != g_screen) {
@@ -172,6 +178,14 @@ void Menus() {
         for (const Press& press : g_presses) {
             if (time >= press.at && time < press.at + 7) { Hold(press.slot, press.buttons); }
         }
+        return;
+    }
+    if (g_training != 0 && screen == kMainMenu) { MainMenuToTraining(time); return; }
+    if (g_training != 0 && screen == kTrainingStart) {  // picks a side for the second device, and goes on
+        const uint32_t part = time % 240;
+        Hold(0, 0);
+        Hold(1, part >= 60 && part < 70 ? kLeft : part >= 130 && part < 140 ? 3 : 0);
+        if (time == 110 || time == 200) { SaveNextPicture(); }
         return;
     }
     if (time == 31) {
@@ -246,7 +260,10 @@ using SwapFn = BOOL(WINAPI*)(HDC);
 SwapFn g_real_swap = nullptr;
 std::vector<uint8_t>* g_picture = nullptr;  // where the next frame goes
 int g_width = 0, g_height = 0;
+void OverlayDone(HDC dc);
+void AfterDrill();
 BOOL WINAPI SwapHook(HDC dc) {
+    OverlayDone(dc);
     if (g_picture != nullptr) {
         RECT area = {};
         GetClientRect(WindowFromDC(dc), &area);
@@ -258,6 +275,7 @@ BOOL WINAPI SwapHook(HDC dc) {
         glReadPixels(0, 0, g_width, g_height, GL_RGBA, GL_UNSIGNED_BYTE, g_picture->data());
         g_picture = nullptr;
     }
+    AfterDrill();
     return g_real_swap(dc);
 }
 auto Differences(const std::vector<uint8_t>& left, const std::vector<uint8_t>& right) -> int {
@@ -361,7 +379,7 @@ auto TakeSample() -> Sample {
 
 auto Mash() -> uint32_t {
     static constexpr uint32_t kDirections[] = {0, kDown, kLeft, kRight, kUp, kDown | kLeft, kDown | kRight};
-    return kDirections[Random(7)] | (Random(3) != 0 ? 1u << Random(4) : 0);
+    return kDirections[Random(7)] | (Random(3) != 0 ? 2u << Random(4) : 0);
 }
 void BeforeReplayTick() {
     if (g_replay == 0) {
@@ -447,6 +465,263 @@ auto PatchImport(uintptr_t dll, const char* wanted, void* replacement) -> bool {
     return false;
 }
 
+// ---- Training mode, with bsim_training.dll: its keys, and pictures of what it draws
+constexpr uint32_t kFighterClock = 0x30;  // 16 bits, goes up by 1 in every tick
+constexpr uint32_t kDrillStart = 200, kDrillSave = 680, kDrillLoads = 2, kDrillLength = 240;
+void MainMenuToTraining(uint32_t time) {
+    constexpr uint32_t kFirst = 60, kEach = 16, kHeld = 6;
+    const uint32_t step = time < kFirst ? g_training + 1 : (time - kFirst) / kEach;
+    const bool down = time >= kFirst && (time - kFirst) % kEach < kHeld;
+    Hold(0, 0);
+    Hold(1, down && step < g_training ? kDown : down && step == g_training ? 3 : 0);
+}
+auto Fighter(uint32_t player) -> uint32_t {
+    const uint32_t app = Global(kApp), battle = app != 0 ? At<uint32_t>(app + 0x9E4) : 0;
+    if (battle == 0) { return 0; }
+    const uint32_t slot = At<uint32_t>(battle + 0x4EA8 * player + 0x9968) & 0xFFF;
+    return slot != 0 && slot <= 1024 ? Global(0x5F1538 + 4 * (slot - 1)) : 0;
+}
+HWND g_window = nullptr;
+HWND WINAPI OurWindow() { return g_window; }
+auto Clock() -> uint16_t { return At<uint16_t>(Fighter(0) + kFighterClock); }
+
+double g_overlay_time = 0;
+uint32_t g_overlay_frames = 0;
+LARGE_INTEGER g_overlay_start = {};
+SwapFn g_training_swap = nullptr;
+BOOL WINAPI TimedSwap(HDC dc) {
+    glFinish();
+    QueryPerformanceCounter(&g_overlay_start);
+    return g_training_swap(dc);  // it draws, and then calls our SwapHook
+}
+void OverlayDone(HDC dc) {
+    g_window = WindowFromDC(dc);
+    if (g_overlay_start.QuadPart == 0) { return; }
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    g_overlay_time += double(now.QuadPart - g_overlay_start.QuadPart) * 1000 / double(frequency.QuadPart);
+    ++g_overlay_frames;
+    g_overlay_start = {};
+}
+
+std::vector<uint8_t> g_drill_picture;
+int g_drill_pictures = 0, g_drill_same = 0, g_drill_different = 0;
+std::array<Sample, kDrillLength> g_drill_samples;
+bool g_drill_failed = false;
+void DrillFrameDone();
+void DrillCheck(bool right, const char* what) {
+    Say("%s: %s", right ? "right" : "FAILED", what);
+    g_drill_failed = g_drill_failed || !right;
+}
+// Buttons for a moment of the drill. The same clock gives the same ones, so they repeat after going back.
+auto DrillButtons(uint32_t time) -> uint32_t {
+    if (time < 60) { return kRight; }
+    static constexpr uint32_t kMoves[] = {kL, kE, kDown | kL, kS, kRight | kL, kH, kDown | kH, kE | kS};
+    const uint32_t part = (time - 60) / 60;
+    return (time - 60) % 60 < 4 ? kMoves[part % 8] : 0;
+}
+// The keyboard and controllers themselves, whose keys the fight also looks at.
+constexpr uint32_t kKeysHeld = 0x3E7, kKeysReleased = 0x585, kUnusedKey = 0xCE;
+template <class F>
+void ForEachKeys(F&& f) {
+    const uint32_t manager = Global(kInputManager);
+    for (uint32_t kind = 0; kind < 7; ++kind) {
+        const uint32_t list = manager + 0x60 + kind * 12;
+        for (uint32_t entry = At<uint32_t>(list); entry != At<uint32_t>(list + 4); entry += 4) {
+            const uint32_t item = At<uint32_t>(entry);
+            if (item != 0 && At<uint32_t>(item + 12) != 0) { f(At<uint32_t>(item + 12)); }
+        }
+    }
+}
+uint32_t g_after_buttons = 0;
+bool g_key_reached_tick = false;
+auto Attacking() -> bool {
+    const uint32_t action = At<uint16_t>(Fighter(0) + 0x1C22);
+    return action >= 33 && action <= 353;
+}
+auto Gauge() -> int { return At<uint16_t>(Fighter(0) + 0x1BE0); }
+// Buttons that change during a pause.
+void AfterDrillButtons(int frame) {
+    static int gauge = 0;
+    const auto hold = [&](int from, uint32_t buttons) { if (frame == from) { g_after_buttons = buttons; } };
+    hold(240, kL);
+    if (frame == 249) { DrillCheck(!Attacking(), "nothing yet"); }
+    if (frame == 310) { DrillCheck(Attacking(), "button held during the pause"); }
+    if (frame == 399) { DrillCheck(!Attacking(), "the move is over, button still held"); }
+    hold(420, 0);
+    hold(430, kL);
+    if (frame == 425) { ForEachKeys([](uint32_t keys) { At<uint8_t>(keys + kKeysHeld + kUnusedKey) = 1; }); g_key_reached_tick = false; }
+    if (frame == 500) {
+        DrillCheck(Attacking(), "button pressed again during the pause");
+        DrillCheck(g_key_reached_tick, "change of a key during the pause");
+        g_after_buttons = 0;
+    }
+    hold(620, kL);
+    hold(630, 0);
+    if (frame == 700) { DrillCheck(!Attacking(), "button let go before the next frame does nothing"); gauge = Gauge(); }
+    hold(710, kH | kE | kS);
+    if (frame == 780) { DrillCheck(Gauge() == gauge - 1000, "super held during the pause"); }
+    if (frame > 215) {
+        ++g_reads;
+        Hold(0, g_after_buttons);
+        g_state[1] = g_state[0];
+    }
+}
+// Pause, two single frames, and on. Once per drawn frame, because a pause also stops our ticks.
+int g_after_drill = 0;
+bool g_after_drill_done = false;
+void AfterDrill() {
+    static uint16_t paused = 0;
+    DrillFrameDone();
+    if (g_after_drill_done) { g_key = g_key == 0 ? VK_HOME : 0; }  // so that the pause can't stop the end
+    if (g_after_drill == 0 || g_after_drill_done) { return; }
+    const int frame = g_after_drill++;
+    constexpr int kHeld = 4;
+    const auto press = [&](int from, int key) { if (frame >= from && frame < from + kHeld) { g_key = key; } };
+    g_key = 0;
+    press(9, VK_HOME);
+    press(60, VK_END);
+    press(90, VK_END);
+    press(130, VK_HOME);
+    press(170, VK_PRIOR);
+    press(190, VK_NEXT);
+    if (frame == 25) { paused = Clock(); }
+    if (frame == 59) { DrillCheck(Clock() == paused, "stands still while paused"); }
+    if (frame == 89) { DrillCheck(uint16_t(Clock() - paused) == 1, "one frame ahead"); }
+    if (frame == 129) { DrillCheck(uint16_t(Clock() - paused) == 2, "two frames ahead"); }
+    if (frame == 169) { DrillCheck(uint16_t(Clock() - paused) > 20, "goes on after the pause"); }
+    if (frame == 40 || frame == 120 || frame == 185 || frame == 205) { g_picture = &g_drill_picture; }
+    for (const int home : {220, 320, 400, 510, 600}) { press(home, VK_HOME); }
+    for (const int first : {250, 440, 640, 720}) {
+        for (int step = 0; step < 3; ++step) { press(first + step * 20, VK_END); }
+    }
+    AfterDrillButtons(frame);
+    if (frame == 785) { g_after_drill_done = true; }
+    // Another tick has to run for the end.
+    if (frame >= 781) { g_key = VK_END; }
+}
+auto FreezeLeft() -> int {
+    int left = 0;
+    for (uint32_t player = 0; player < 2; ++player) {
+        const uint32_t fighter = Fighter(player);
+        for (const uint32_t timer : {0x32, 0x36, 0x3A}) { left = std::max(left, fighter != 0 ? int(At<int16_t>(fighter + timer)) : 0); }
+    }
+    return left;
+}
+// Tries buttons together until the scene freezes for a super, and takes pictures of the meter there.
+bool g_find_freeze = false;
+bool FindFreeze(uint32_t time, void(__cdecl* run_tick)()) {
+    constexpr uint32_t kEach = 75, kWalk = 150, kAfter = 420;
+    static constexpr uint32_t kButtons[] = {kH | kE | kS, kL | kE | kS, kL | kH, kH | kS, kH | kE, kL | kS, kL | kE, kH};  // the first is the usual super
+    static constexpr uint32_t kWith[] = {0, kDown, kRight, kLeft};
+    static uint32_t found = 0;
+    const uint32_t part = (time - std::min(time, kWalk)) / kEach, count = 8 * 4;
+    const uint32_t buttons = kButtons[part / 4 % 8] | kWith[part % 4];
+    const bool press = time >= kWalk && found == 0 && (time - kWalk) % kEach < 4;
+    Hold(0, time < kWalk ? kRight : press ? buttons : 0);
+    g_state[1] = g_state[0];
+    run_tick();
+    const int left = FreezeLeft();
+    static int last_left = 0;
+    if ((left > 0) != (last_left > 0)) { Say("tick %u: freeze %d -> %d", unsigned(time), last_left, left); }
+    last_left = left;
+    static uint32_t last_action = 0;
+    const uint32_t action = At<uint16_t>(Fighter(0) + 0x1C22);
+    if (action != last_action || (press && (time - kWalk) % kEach == 0)) {
+        const auto* gauges = &At<uint16_t>(Fighter(0) + 0x1BDA);
+        Say("tick %u: buttons %X, action %u -> %u, gauges %u %u %u %u %u", unsigned(time), unsigned(press ? buttons : 0), unsigned(last_action), unsigned(action), gauges[0], gauges[1], gauges[2], gauges[3], gauges[4]);
+    }
+    last_action = action;
+    if (found == 0 && left > 0) {
+        found = time;
+        Say("tick %u: buttons %X freeze the scene for %d ticks, action %u", unsigned(time), unsigned(buttons), left, unsigned(At<uint16_t>(Fighter(0) + 0x1C22)));
+    }
+    if (found != 0 && (left == 40 || time == found + 110 || time == found + 230 || time == found + 330 || time == found + 430 || time == found + 500)) { g_picture = &g_drill_picture; }
+    if (found == 0 && part < count) { return false; }
+    if (found != 0 && time < found + 90 + kAfter) { return false; }
+    DrillCheck(found != 0, "a scene freeze");
+    return true;
+}
+bool Drill(uint32_t time, void(__cdecl* run_tick)()) {
+    if (g_find_freeze) { return FindFreeze(time, run_tick); }
+    static uint32_t loads = 0, last_action = 0;
+    if (time == 1) {
+        const auto dll = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"bsim_training.dll"));
+        DrillCheck(dll != 0 && PatchImport(dll, "GetAsyncKeyState", reinterpret_cast<void*>(&KeyState)) &&
+                       PatchImport(dll, "GetForegroundWindow", reinterpret_cast<void*>(&OurWindow)), "test keys");
+        auto& swap = At<SwapFn>(Base() + kIatSwapBuffers);
+        DWORD old;
+        VirtualProtect(&swap, 4, PAGE_READWRITE, &old);
+        g_training_swap = swap;
+        swap = &TimedSwap;
+        VirtualProtect(&swap, 4, old, &old);
+        Say("fight of kind %u", unsigned(At<uint32_t>(At<uint32_t>(Global(kApp) + 0x9E4) + 0x18768)));
+    }
+    if (g_after_drill == 0) { g_key = 0; }
+    const uint32_t end = kDrillSave + (kDrillLoads + 1) * kDrillLength;
+    uint32_t moment = time;
+    if (time >= kDrillSave && time < end) {
+        moment = (time - kDrillSave) % kDrillLength;
+        if (moment == 0) { g_key = time == kDrillSave ? VK_INSERT : VK_DELETE; loads += time == kDrillSave ? 0 : 1; }
+        // Different buttons in the last tick, so that a held one could be mistaken for a new one.
+        Hold(0, moment == kDrillLength - 1 ? 1 : DrillButtons(moment + 60));
+        g_state[1] = g_state[0];  // whichever device plays
+    } else if (time < end) {
+        Hold(0, DrillButtons(time - std::min(time, kDrillStart)));
+        g_state[1] = g_state[0];
+    } else {
+        g_after_drill = std::max(g_after_drill, 1);  // the rest is in AfterDrill
+        Hold(0, time < end + 6 ? 1 : g_after_buttons);
+        ForEachKeys([](uint32_t keys) { g_key_reached_tick = g_key_reached_tick || At<uint8_t>(keys + kKeysReleased + kUnusedKey) != 0; });
+        g_state[1] = g_state[0];
+        if (g_after_drill_done) {
+            Say("replays: %u loads, %d samples the same, %d different", unsigned(loads), g_drill_same, g_drill_different);
+            DrillCheck(loads == kDrillLoads && g_drill_same == int(kDrillLoads * (kDrillLength - 1)) && g_drill_different == 0, "same fight after loading");
+            Say("drawing the overlay: %.3f ms on average, %u frames", g_overlay_time / std::max(g_overlay_frames, 1u), unsigned(g_overlay_frames));
+            return true;
+        }
+    }
+    // In versus, the second player walks back, which blocks, and the first one follows.
+    if (At<uint32_t>(At<uint32_t>(Global(kApp) + 0x9E4) + 0x18768) != 7 && time < end) {
+        uint32_t buttons = 0;
+        memcpy(&buttons, g_state[0].data(), 4);
+        Hold(1, buttons == 0 || time < kDrillStart ? kRight : buttons);  // the macro put this one on the left
+        Hold(0, kRight);
+    }
+    const int freeze = FreezeLeft();
+    if (freeze == 88 || freeze == 40) { Say("tick %u: scene freeze, %d left", unsigned(time), freeze); }
+    if (freeze == 40) { g_picture = &g_drill_picture; }
+    // A picture in every phase of the moves.
+    const uint32_t fighter = Fighter(0);
+    const uint32_t action = fighter != 0 ? At<uint16_t>(fighter + 0x1C22) : 0;
+    const uint32_t frame = fighter != 0 ? At<uint16_t>(fighter + 0x262E) : 0;
+    if (time > kDrillStart && time < kDrillSave && action > 35 && frame % 4 == 3 && g_drill_pictures < 40) { g_picture = &g_drill_picture; }
+    if (action != last_action) { Say("tick %u: action %u -> %u", unsigned(time), unsigned(last_action), unsigned(action)); }
+    last_action = action;
+    static uint32_t last_other = 0;
+    const uint32_t other = Fighter(1) != 0 ? At<uint16_t>(Fighter(1) + 0x1C22) : 0;
+    if (other != last_other) { Say("tick %u: other one %u -> %u, health %u", unsigned(time), unsigned(last_other), unsigned(other), unsigned(At<uint16_t>(Fighter(1) + 0x1BDA))); }
+    last_other = other;
+    run_tick();
+    if (time >= kDrillSave && time < end && moment != 0) {  // the key works in the tick after it
+        const Sample now = TakeSample();
+        Sample& expected = g_drill_samples[moment];
+        if (time < kDrillSave + kDrillLength) { expected = now; }
+        else if (now == expected) { ++g_drill_same; }
+        else { ++g_drill_different; }
+    }
+    return false;
+}
+void SaveNextPicture() { g_picture = &g_drill_picture; }
+void DrillFrameDone() {
+    if (g_drill_picture.empty()) { return; }
+    char name[60];
+    snprintf(name, sizeof(name), "autoplay-t%02d.ppm", g_drill_pictures++);
+    SavePicture(name, g_drill_picture);
+    g_drill_picture.clear();
+}
+
 // ---- The plan of a fight
 uint32_t g_fights = 2, g_fight_ticks = 2400, g_in_fight = 0, g_replay_every = 540;
 bool g_stress = false, g_ended = false;
@@ -473,6 +748,7 @@ void End(const char* why) {
 
 void __cdecl AroundTick(uintptr_t /*app*/, void(__cdecl* run_tick)()) {
     ++g_now;
+    ++g_reads;
     if (g_now == 1) {
         FindDrawing();
         const auto rollback = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"bsim_rollback.dll"));
@@ -487,6 +763,7 @@ void __cdecl AroundTick(uintptr_t /*app*/, void(__cdecl* run_tick)()) {
         run_tick();
         return;
     }
+    if (g_training != 0) { DrillFrameDone(); }
     const bool fighting = Fighting();
     if (Global(kBattle) == 0) {
         if (g_in_fight != 0) {
@@ -498,7 +775,7 @@ void __cdecl AroundTick(uintptr_t /*app*/, void(__cdecl* run_tick)()) {
             if (g_fight >= g_fights) { End("DONE"); }
         }
         Menus();
-        if (g_now - g_menu_since > 60 * 150) { End("FAILED: stuck in the menus"); }
+        if (g_now - g_menu_since > 60 * (g_training != 0 ? 70 : 150)) { End("FAILED: stuck in the menus"); }
         run_tick();
         return;
     }
@@ -515,6 +792,10 @@ void __cdecl AroundTick(uintptr_t /*app*/, void(__cdecl* run_tick)()) {
         g_menu_since = g_now;
     }
     const uint32_t time = ++g_in_fight;
+    if (g_training != 0) {
+        if (Drill(time, run_tick)) { End(g_drill_failed ? "FAILED" : "DONE"); }
+        return;
+    }
     if (g_frozen >= 0) {
         Freeze();
         if (g_frozen >= 0) { return; }  // no tick: the fight stands still
@@ -594,6 +875,8 @@ extern "C" __declspec(dllexport) auto __cdecl BsimLoad(const BsimCore* core) -> 
     g_fights = option(L"fights", 2);
     g_seed = option(L"seed", 1);
     g_stress = option(L"stress", 0) != 0;
+    g_training = option(L"training", 0);
+    g_find_freeze = option(L"find_freeze", 0) != 0;
     g_fight_ticks = option(L"fight_ticks", 2400);
     g_replay_every = std::max(option(L"replay_every", 540), 200u);
     g_extension.size = sizeof(g_extension);
