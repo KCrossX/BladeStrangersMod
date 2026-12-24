@@ -8,9 +8,9 @@ Status: accepted by the author with changes, which are worked in here (draft 3, 
 changes, one topic at a time, each measured in BSIM itself. We don't merge the two
 code bases: they save the game, hook it and handle sound in different ways.
 
-**The author is doing the extension split** in 0.6.0, which isn't public yet. By their account,
-extensions there load from a folder, and several can run around each tick, with the rollback always
-innermost: the others see each tick once, without the replays. No code in their tree until 0.6.0 is out.
+**The extension split is out** as 0.6.0 rc.1 (commit `c2016d5`, 2026-12-24). Extensions load from
+`bsim\extensions`, and several can run around each tick, with the rollback always innermost: the others see
+each tick once, without the replays.
 
 ## Working rules (from their `AGENTS.md` and guide)
 
@@ -36,11 +36,9 @@ innermost: the others see each tick once, without the replays. No code in their 
 
 ### 0. Interface (the author's side)
 - Settled in 0.6.0: more than one `around_tick`, in a fixed order.
-- Open, suggested by the author's review and waiting for their decision:
-  - **Shared saving and loading**, offered through the core.
-  - An **"offline only" type**, which the loader switches off for online matches. Without it,
-    the training tools would be refused: pausing and loading count as gameplay changes, which 0.6.0
-    refuses even offline.
+- Also settled there: **shared saving and loading** (`save_match`, `load_match`, one save) and an
+  **offline-only type** (`kOffline`), which the loader switches off in lobbies. Both tested, see `re-notes.md`.
+- To raise with the author: a load leaves the state of the input devices alone, which the guide doesn't say.
 
 ### 1. Build BSIM and measure it on this PC (no code)
 - Build in Ubuntu 24.04 (WSL) and install into a separate copy of the game. A build of our own is
@@ -65,8 +63,9 @@ innermost: the others see each tick once, without the replays. No code in their 
 - Hiding graphics errors from the game (`skip_gl_errors`) gets a switch of its own.
 - Partial sprite uploads touch what `textures.cpp` in the rollback does. Measure separately,
   later.
-- **First version works** (2026-12-24, local only): drawing takes about 40 % less of the game thread's time,
-  see `re-notes.md`. Left: adapt it to 0.6.0, test a match online, update their README and release scripts.
+- **Works on 0.6.0** (2026-12-24): drawing takes 22 to 40 % less of the game thread's time, and the
+  picture is the same pixel for pixel, see `re-notes.md`. Sent as pull request 1. Left: a match online. Whether
+  releases include it is the author's decision.
 - **Done when:** frame times are better with it on, and the picture is unchanged.
 
 ### 3. Two copies on one PC
@@ -86,8 +85,7 @@ innermost: the others see each tick once, without the replays. No code in their 
 - Online only after it has been tested with step 3 and played.
 
 ### 5. Training mode extension
-- Savestates, pause and frame advance, with their own menu tab. Depends on both open
-  points in step 0.
+- Savestates, pause and frame advance, with their own menu tab. 0.6.0 has what it needs.
 
 ### 6. Wind down this repository
 - README points players to BSIM. The repository stays up for its notes and history.

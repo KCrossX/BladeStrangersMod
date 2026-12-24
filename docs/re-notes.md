@@ -1256,3 +1256,46 @@ average of the medians of three readings:
   the graphics card still do their work, and time inside `SwapBuffers` isn't counted. So a slow PC may gain
   less than this, or more. Not measured.
 - Not tested: online, AMD or Intel graphics, Wine, and a change of the OpenGL context (none was logged).
+
+## BSIM 0.6.0 (rc.1) tested by itself (2026-12-24)
+
+Commit `c2016d5`, on an i7-9750H with an RTX 2070, far above the minimum specs. The game played by itself with
+`tools/bsim-autoplay` (a test-only extension, and `run.ps1`), offline, in one copy.
+
+**Its own tests:** all 14 that need no running game pass, `spectators_test.sh` included. `loader_test.sh` passes all 12
+cases with the release build, run on Windows instead of Wine. Two things about that test:
+- With the test build, the case `many` fails: the built-in probe `joy_poll_b` has already hooked `0x2CAD10`
+  (`kJoystickRefresh`), which the test's `stuck.dll` wants. Only the test is affected.
+- On Windows, our copy needed two changes: `WM_CLOSE` to close the warning (`IDOK` did nothing), and looking only for
+  the mod's own message box. Cases with a warning can't run at the same time as others.
+
+**Rollback stress tests in a real fight, one stage:** F4 passes all parts, also through a round change: 30,497 ticks replayed, 0
+different. F3 passes: 8,337 replayed, 0 different, 5.05 ms on average, 10.39 at worst. The crash of 0.5.0-rc.1 didn't
+come back, but the way into it (leaving the match while F4 runs) wasn't tried.
+
+| F4 | Average | Worst |
+|---|---|---|
+| Save, through the round change | 1.27 ms | 2.73 ms |
+| Load, same | 2.57 ms | 4.83 ms |
+| 7 ticks back on every tick, one save, everything | 4.85 ms | 7.83 ms |
+| Same, through the round change | 5.97 ms | 14.60 ms |
+
+**Saving and loading for extensions** (`save_match`, `load_match`): 90 ticks with the same buttons again. The state of the
+input devices isn't loaded, it differed after every load. An extension that replays inputs has to put it back itself (the first
+`0x1E8` bytes of each device):
+- Put back: 35 of 35 replays the same (random numbers, positions, health and gauges).
+- Left alone: 53 of 68 the same. Probably a button that was held before the load counts as held already.
+- The first save of a match took 80 to 97 ms, which is a visible hitch. Later ones about 2 ms.
+- As a check of the test, other buttons came out different in 34 of 35 runs.
+
+**Drawing extension on 0.6.0:** the picture is the same pixel for pixel with both settings, in 55 of 55 frozen moments. The
+game's own time for drawing, medians:
+
+| Fight | Off | Answers remembered | Also no error checks |
+|---|---|---|---|
+| 9 stages to the left, short | 2.58 ms | 2.00 ms | 0.48 ms |
+| 11 to the left, whole match | 2.74 ms | 1.78 ms | 0.58 ms |
+| 8 to the left, short | 2.68 ms | 1.62 ms | 0.51 ms |
+| 11 to the left, again | 2.56 ms | 1.74 ms | 0.62 ms |
+
+So 22 to 40 % less. Still not tested: online, other graphics cards, Wine, and a change of the OpenGL context.
